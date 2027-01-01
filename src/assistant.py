@@ -740,7 +740,7 @@ def main():
     import xai_auth  # only for its reader of .env
     linux = sys.platform.startswith("linux")
     p = argparse.ArgumentParser(description="Smart speaker voice assistant")
-    p.add_argument("--model", default=xai_auth.env("RASPIDR_WAKE_MODEL", "hey_peedor"),
+    p.add_argument("--model", default=xai_auth.env("RASPIDR_WAKE_MODEL").strip() or "hey_peedor",
                    help="the wake word model from models/ (default: RASPIDR_WAKE_MODEL in the environment or .env)")
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--patience", type=int, default=2)

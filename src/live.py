@@ -407,6 +407,7 @@ class Conversation:
         self.why = "ended"
         self.items = {}  # item id → [s received, content index]: the answer being spoken
         self.user_talking = False
+        self.speech_count = 0  # how many times the user has started to speak: a goodbye holds for one count only
         self.stopped_at = None
         self.active_at = time.monotonic()  # the last time anyone said anything
         self.mode = None
@@ -581,7 +582,7 @@ class Conversation:
                 log(f"[LIVE] levels dBFS, quiet: mic {fmt(lv['mic'])} → {fmt(lv['out'])}; while talking: "
                     f"mic {fmt(lv['mic_play'])} → {fmt(lv['out_play'])}"
                     + (f"; fell behind: {dropped * 20} ms of the microphone dropped" if dropped else ""))
-            if self.end_after_answer and not playing:
+            if self.end_after_answer and not playing and not self.user_talking:
                 return self.end("the model ended it (end_conversation)")
             if self.args.idle and now - self.active_at > self.args.idle:
                 return self.end(f"{self.args.idle:g} s of silence")
@@ -606,6 +607,7 @@ class Conversation:
 
     def on_speech_started(self, event, ws):
         self.user_talking = True
+        self.speech_count += 1
         over = self.duplex.playing()
         log(f"[LIVE] xAI → speech started{' over the answer' if over else ''}")
         if self.end_after_answer:
@@ -675,12 +677,14 @@ class Conversation:
                 self.tool(call, ws)
 
     def tool(self, call, ws):
-        task = asyncio.create_task(self.run_tool(call, ws))
+        task = asyncio.create_task(self.run_tool(call, ws, self.speech_count))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def run_tool(self, call, ws):
+    async def run_tool(self, call, ws, speech_count):
+        """Carries out a tool call of a response that ended when the user had spoken `speech_count` times."""
         name = call.get("name")
+        stale = False
         log(f"[LIVE] xAI → tool {name}({call.get('arguments') or ''})")
         try:
             arguments = json.loads(call.get("arguments") or "{}")
@@ -689,8 +693,12 @@ class Conversation:
         if not isinstance(arguments, dict):
             arguments = {}
         if name == "end_conversation":
-            output = {"ok": True}
-            self.end_after_answer = True  # watch() ends it when the goodbye has been played
+            stale = self.speech_count != speech_count  # the user went on before this task got its turn
+            output = {"ok": not stale, **({"note": "the user went on speaking"} if stale else {})}
+            if stale:
+                log("[LIVE] the user goes on: the conversation does not end")
+            else:
+                self.end_after_answer = True  # watch() ends it when the goodbye has been played
         elif name == "set_volume":
             output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")
@@ -702,7 +710,7 @@ class Conversation:
         await ws.send(json.dumps({"type": "conversation.item.create",
                                   "item": {"type": "function_call_output", "call_id": call["call_id"],
                                            "output": json.dumps(output)}}))
-        if not self.end_after_answer:
+        if not self.end_after_answer and not stale:  # after a goodbye nothing more is said; xAI answers new speech itself
             await ws.send(json.dumps({"type": "response.create"}))
 
     def look(self, arguments):

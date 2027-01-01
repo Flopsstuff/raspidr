@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
+use crate::config::Config;
 use crate::gauge::Gauge;
 use crate::gpio::{self, mono_ns, Input};
 use crate::inputs::{Button, Gesture};
@@ -25,10 +26,8 @@ use crate::state;
 use crate::volume::{self, Volume, LEVELS};
 
 const BATTERY_POLL: Duration = Duration::from_secs(60);
-const LOW_ON: f64 = 15.0; // % — the low battery indicator, with hysteresis
-const LOW_OFF: f64 = 18.0;
-const SHUTDOWN_V: f64 = 3.55; // cell volts on battery…
-const SHUTDOWN_READS: u32 = 3; // …this many reads in a row (a load dip mustn't power it off)
+/// Reads in a row under the shutdown voltage before the poweroff: a load dip mustn't power it off.
+const SHUTDOWN_READS: u32 = 3;
 const TICK_GAP: Duration = Duration::from_millis(150);
 
 pub struct Options {
@@ -52,7 +51,8 @@ struct Knob {
     soc: Option<f64>,
     volts: Option<f64>,
     low: bool,
-    under: u32, // reads in a row below SHUTDOWN_V
+    config: Config,
+    under: u32, // reads in a row below the shutdown voltage
     charging: bool,
     battery_sent: Option<String>,
     battery_now: Arc<Notify>,
@@ -61,7 +61,8 @@ struct Knob {
 }
 
 /// Reads the gauge at start, every BATTERY_POLL and right after `now` is notified (charger plugged in / out).
-/// Its own task: a read with retries takes up to ~0.3 s and the loop must keep answering the knob.
+/// Its own task: a read with retries takes ~0.3 s, up to ~10 s when the gauge is silent, and the loop must keep
+/// answering the knob.
 async fn battery_task(readings: UnboundedSender<Reading>, now: Arc<Notify>) {
     let mut gauge = Gauge::new();
     loop {
@@ -189,8 +190,9 @@ impl Knob {
         self.volts = reading.map(|(_, volts)| volts);
         self.send_battery();
         self.check_shutdown().await;
-        let limit = if self.low { LOW_OFF } else { LOW_ON };
-        let low = !self.charging && self.soc.is_some_and(|soc| soc < limit);
+        let limit = if self.low { self.config.low_battery_off() } else { self.config.low_battery };
+        // an unknown charge changes nothing: a gauge that didn't answer is no reason to call the battery fine
+        let low = !self.charging && self.soc.map_or(self.low, |soc| soc < limit);
         if low != self.low {
             self.low = low;
             self.ring.set_low_battery(low);
@@ -207,7 +209,8 @@ impl Knob {
         let Some(volts) = self.volts else {
             return; // no read — neither a reason to power off nor to reset the count
         };
-        if self.charging || volts >= SHUTDOWN_V {
+        let limit = self.config.shutdown_volts;
+        if self.charging || volts >= limit {
             if self.under > 0 {
                 log!("[BAT] {volts:.2} V — poweroff cancelled");
             }
@@ -215,7 +218,7 @@ impl Knob {
             return;
         }
         self.under += 1;
-        log!("[BAT] {volts:.2} V < {SHUTDOWN_V} V on battery ({}/{SHUTDOWN_READS})", self.under);
+        log!("[BAT] {volts:.3} V < {limit:.2} V on battery ({}/{SHUTDOWN_READS})", self.under);
         if self.under >= SHUTDOWN_READS {
             self.shutdown(volts).await;
         }
@@ -284,6 +287,7 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     let (server, mut events) = Server::listen(&opts.socket)?;
     let battery_now = Arc::new(Notify::new());
     let (readings_tx, mut readings) = unbounded_channel();
+    let config = Config::load(&opts.root);
     let mut knob = Knob {
         dry: opts.dry,
         ring: RingHandle::start(ring_output),
@@ -295,6 +299,7 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         soc: None,
         volts: None,
         low: false,
+        config,
         under: 0,
         charging,
         battery_sent: None,
@@ -304,11 +309,13 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     };
     knob.ring.set_muted(!knob.awake);
     log!(
-        "[KNOB] volume {}/{LEVELS}, wake word {}, socket {}; power: {}{}",
+        "[KNOB] volume {}/{LEVELS}, wake word {}, socket {}; power: {}; low battery under {}%, poweroff under {:.2} V{}",
         knob.volume.level + 1,
         if knob.awake { "on" } else { "OFF" },
         opts.socket.display(),
         if charging { "charger" } else { "battery" },
+        config.low_battery,
+        config.shutdown_volts,
         if opts.dry { " — DRY RUN: nothing is changed" } else { "" },
     );
     tokio::spawn(battery_task(readings_tx, battery_now));

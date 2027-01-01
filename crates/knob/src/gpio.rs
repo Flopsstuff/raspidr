@@ -37,7 +37,10 @@ pub fn open() -> gpiocdev::Result<(Request, Decoder)> {
         .with_bias(Bias::PullUp)
         .with_edge_detection(EdgeDetection::BothEdges)
         .with_debounce_period(BUTTON_DEBOUNCE)
+        // the UPS drives the pin only weakly, and either of the Pi's pulls wins over it: the boot-time pull-up on
+        // GPIO4 keeps it high on battery, a pull-down keeps it low on the charger. No pull — it follows the UPS
         .with_line(POWER)
+        .with_bias(Bias::Disabled)
         .with_edge_detection(EdgeDetection::BothEdges)
         .with_debounce_period(POWER_DEBOUNCE)
         .request()?;

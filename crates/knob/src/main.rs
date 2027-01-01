@@ -10,6 +10,7 @@
 //! The decoders and the protocol helpers are pure and tested on the Mac with `cargo test`.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
+mod config;
 mod frames;
 mod ws2812;
 mod inputs;

@@ -9,7 +9,8 @@ counts them (--patience frames in a row above the threshold = one activation).
 The corpus: parquet files with the columns `audio` ({bytes: a WAV file}) and `transcription`, as Golos is published on
 Hugging Face (bond005/sberdevices_golos_100h_farfield, bond005/sberdevices_golos_10h_crowd — commands to a voice
 assistant, recorded up close and from afar). Needs pyarrow (<18 with numpy 1.x). Utterances whose transcription has
-one of the --skip words are left out: they are the wake phrase itself, not a false activation.
+the wake phrase itself (the word's `wake` spellings in words.py, or --skip) are left out: they are no false
+activation. Its parts and similar phrases («купи ирис») stay in — firing on them is what is counted.
 """
 import argparse
 import glob
@@ -35,12 +36,18 @@ CHUNK_S = 300  # features are computed on chunks of this length
 GAP_S = 0.4  # pause between utterances
 
 
+def plain(text):
+    """A transcript and a phrase brought to one spelling: «ё» is often written «е»."""
+    return " ".join(text.lower().replace("ё", "е").split())
+
+
 def utterances(paths, skip):
+    skip = [plain(s) for s in skip]
     for path in paths:
         for batch in pq.ParquetFile(path).iter_batches(batch_size=256, columns=["audio", "transcription"]):
             for row in batch.to_pylist():
                 text = row["transcription"] or ""
-                if any(s in text for s in skip):
+                if any(s in plain(text) for s in skip):
                     continue
                 with wave.open(io.BytesIO(row["audio"]["bytes"])) as w:
                     if w.getframerate() != SR or w.getnchannels() != 1 or w.getsampwidth() != 2:
@@ -87,12 +94,13 @@ def main():
     words.add_argument(p)
     p.add_argument("--model", help="default: models/<word>.npz")
     p.add_argument("--patience", type=int, default=2, help="frames in a row above the threshold, as on the speaker")
-    p.add_argument("--skip", default="ирис", help="leave out utterances with these words (comma-separated)")
+    p.add_argument("--skip", help="leave out utterances with these phrases, comma-separated (default: the word's "
+                                  "wake phrase as words.py spells it)")
     p.add_argument("--show", type=int, default=15, help="how many of the loudest false activations to print")
     p.add_argument("paths", nargs="*")
     args = p.parse_args()
     model = NpzModel(args.model or os.path.join(os.path.dirname(HERE), "models", f"{args.word}.npz"))
-    skip = [w for w in args.skip.split(",") if w]
+    skip = [s for s in args.skip.split(",") if s.strip()] if args.skip is not None else words.Word(args.word).wake
     paths = args.paths or sorted(glob.glob(os.path.join(HERE, "data", "golos", "*.parquet")))
 
     feats = AudioFeatures(inference_framework="onnx", ncpu=4)

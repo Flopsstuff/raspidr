@@ -20,6 +20,7 @@ SPEECH = [
 
 WORDS = {
     "hey_peedor": dict(
+        wake=["хэй пидор", "хей пидор", "эй пидор"],  # the phrase as a transcript may spell it
         data=DATA,  # the first word: its clips and features sit in data/ itself
         recordings=os.path.join(ROOT, "hey-peedor"),
         piper_pos=["хэй пидор", "хэй, пидор", "хэй пидор!", "хэй, пидор!"],
@@ -45,6 +46,7 @@ WORDS = {
         ] + SPEECH,
     ),
     "alo_iris": dict(
+        wake=["алё ирис", "алло ирис", "ало ирис"],
         data=os.path.join(DATA, "alo_iris"),
         recordings=os.path.join(ROOT, "recordings", "alo-iris"),
         # «алло» with a hard «л» is the same call to the speaker, so it is a positive too
@@ -84,6 +86,7 @@ class Word:
             raise SystemExit(f"unknown wake word {name!r}; known: {', '.join(WORDS)}")
         w = WORDS[name]
         self.name = name
+        self.wake = w["wake"]  # in a speech corpus these are the phrase itself, not a false activation
         self.data = w["data"]
         self.tts = os.path.join(self.data, "tts")  # Piper + macOS say
         self.xai = os.path.join(self.data, "xai")

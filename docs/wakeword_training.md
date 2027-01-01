@@ -105,6 +105,55 @@ What to do in the next version:
 2. More live recordings from the speaker, including "non-phrase" audio: normal conversation in the room as negatives.
 3. Tune the threshold on a live test (0.7–0.9 cuts some of the false activations and catches the phrase just as well).
 
+## Other wake words: `--word`
+
+Every script takes `--word <name>` (default `hey_peedor`). `training/words.py` holds, per word, the phrases to
+synthesize (positives, similar phrases, ordinary speech) and the folders: the first word keeps its data in
+`training/data/` itself and its recordings in `hey-peedor/`; a new word gets `training/data/<word>/` and
+`recordings/<word with a dash>/` (`*.mp3` — TTS clips made by hand, `pi-rec/*.wav` — live recordings). The Piper
+voices, the room noise, the ACAV negatives and the validation set are shared. The model is saved as
+`models/<word>.npz`; the assistant picks it with `--model` or `RASPIDR_WAKE_MODEL`.
+
+```bash
+cd training
+../.venv-train/bin/python generate_tts.py --word alo_iris
+../.venv-train/bin/python generate_xai.py --word alo_iris
+../.venv-train/bin/python build_dataset.py --word alo_iris
+../.venv-train/bin/python train.py --word alo_iris --steps 24000   # on a GPU when there is one
+../.venv-train/bin/python eval_stream.py --word alo_iris
+../.venv-train/bin/python eval_speech.py --word alo_iris           # false activations per hour on Russian speech
+```
+
+`eval_speech.py` glues the utterances of a Russian speech corpus into one stream and counts activations the way the
+speaker does (two frames in a row above the threshold). The corpus is Golos — commands to a voice assistant recorded
+up close and from afar — as published on Hugging Face in parquet (`bond005/sberdevices_golos_100h_farfield`: the
+test and validation files, `bond005/sberdevices_golos_10h_crowd`: the first test file; ~6.9 h in
+`training/data/golos/`). It needs `pyarrow` (`<18` with numpy 1.x). On it the `hey_peedor` model fires 4 times,
+0.58 per hour — close to its 0.65 on the English validation set.
+
+On a machine with a GPU (tried on WSL2 with an RTX 3080, Python 3.12, current torch, a venv made by `uv`):
+`pip install --no-deps openwakeword` (its `tflite-runtime` dependency has no build for Python 3.12) plus
+`onnxruntime scipy scikit-learn tqdm requests onnx onnxscript`; `ffmpeg` from `imageio-ffmpeg`, linked into the venv's
+`bin`. The whole cycle takes about 6 minutes there (build 3.5, training 2.5) against 20 on the Mac, and 12 GB of ACAV
+(3.9 M windows, `download_negatives.py --gb 12`) fit in memory. Each download is a file of its own
+(`acav_<rows>.npy`); `train.py` takes the biggest one in `training/data/`.
+
+### «алё, Ирис» (`alo_iris`), trial run on 2027-01-01
+
+Synthetic voices only — no live recordings yet: 925 Piper/say + 672 xAI positives («алё, Ирис» and «алло, Ирис»),
+43 similar or ordinary phrases as negatives (phone calls «алё, Ириш / Борис / привет», the name after another call
+word, the other assistants at home, «и рис» in ordinary speech), 12 GB of ACAV. Best step 7000 of 24000.
+
+| Check | Result |
+|---|---|
+| Russian speech, 6.9 h (`eval_speech.py`) | 0 false activations at 0.5 |
+| English validation, 10.7 h | 0.19 per hour at 0.5 |
+| Streaming, held-out positives | Piper/say 76/80, unseen xAI voices 72/72 |
+| Streaming, held-out similar phrases | 15/310: «алё, Ириш» 8/10, «а лёд и рис» 4/9, «алё, Ирин» 2/7, «алё, Ира» 1/6; the other 39 phrases never reach 0.3 |
+
+Live on the speaker it catches the user's own voice only at the second or third try: the next run needs live
+recordings (`src/tools/record_samples.py --label alo-iris`, moved to `recordings/alo-iris/pi-rec/`).
+
 ## Gotchas
 
 - Pi: `tflite-runtime 2.14` is built against numpy 1.x → `numpy<2` for aarch64 in `requirements.txt`.

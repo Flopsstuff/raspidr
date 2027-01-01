@@ -27,8 +27,11 @@ name prefix to catch (default "Triki"; empty — off).
 
 Unix socket (controls.KNOB_SOCKET), newline-separated text:
     assistant → knob:  mode <leds mode>
+                       volume <level> | +<steps> | -<steps>  (level 1..24; the ring shows the bar, no tick)
     knob → assistant:  wake on | wake off  (on connect and on every toggle), press, double, summon,
-                       battery <percent>|unknown charger|battery  (on connect and whenever it changes)
+                       battery <percent>|unknown charger|battery  (on connect and whenever it changes),
+                       volume <level> <levels>  (on connect and on every turn)
+                       volume <level> <levels> asked  (the answer to `volume`, once it has been applied)
 """
 import json
 import os
@@ -99,15 +102,40 @@ class Volume:
         m = re.search(r"Front Left: Playback (\d+)", out)
         value = int(m.group(1)) if m else LEVELS[-1]
         self.level = min(range(len(LEVELS)), key=lambda i: abs(LEVELS[i] - value))
+        self.lock = threading.Lock()  # the encoder (main loop) and the socket (a server thread) both change it
 
-    def step(self, delta):
-        """±1 level. Returns False at the end of the range."""
-        new = self.level + delta
-        if not 0 <= new < len(LEVELS):
+    def _write(self, new):
+        """Sets the mixer. The level is kept only when the mixer took it, so a failed change can be asked again."""
+        if subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])]).returncode:
+            log(f"[KNOB] amixer did not set the volume to {new + 1}/{len(LEVELS)}")
             return False
         self.level = new
-        subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])])
         return True
+
+    def step(self, delta):
+        """±1 level. Returns False at the end of the range, or when the mixer refused."""
+        with self.lock:
+            new = self.level + delta
+            if not 0 <= new < len(LEVELS):
+                return False
+            return self._write(new)
+
+    def move(self, steps):
+        """By some levels at once, clamped to the range. Returns False when that changed nothing."""
+        with self.lock:
+            new = max(0, min(len(LEVELS) - 1, self.level + steps))
+            if new == self.level:
+                return False
+            return self._write(new)
+
+    def set(self, level):
+        """To a level 0..len(LEVELS)-1, clamped. Returns False when that is where it already was, or when the mixer
+        refused."""
+        with self.lock:
+            new = max(0, min(len(LEVELS) - 1, level))
+            if new == self.level:
+                return False
+            return self._write(new)
 
 
 class Gauge:
@@ -280,7 +308,7 @@ class Knob:
         self.charging = self.encoder.charging()
         self.battery_now = threading.Event()  # poll right away (charger plugged in/out)
         self.battery_sent = None
-        self.server = Server(KNOB_SOCKET, self.on_line, lambda: [self.wake_line(), self.battery_line()],
+        self.server = Server(KNOB_SOCKET, self.on_line, lambda: [self.wake_line(), self.battery_line(), self.volume_line()],
                              lambda: self.ring.set_mode("off"))
         log(f"[KNOB] volume {self.volume.level + 1}/{len(LEVELS)}, wake word "
             + ("on" if self.awake else "OFF") + f", socket {KNOB_SOCKET}; power: "
@@ -290,6 +318,9 @@ class Knob:
 
     def wake_line(self):
         return "wake on" if self.awake else "wake off"
+
+    def volume_line(self):
+        return f"volume {self.volume.level + 1} {len(LEVELS)}"
 
     def battery_line(self):
         """The charge is unknown when the gauge doesn't answer; the charger pin (GPIO4) is always known."""
@@ -307,6 +338,13 @@ class Knob:
         cmd, _, arg = line.partition(" ")
         if cmd == "mode" and arg in MODES:
             self.ring.set_mode(arg)
+        elif cmd == "volume" and re.fullmatch(r"[+-]?\d+", arg):
+            # from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
+            moved = self.volume.move(int(arg)) if arg[0] in "+-" else self.volume.set(int(arg) - 1)
+            level = self.volume.level
+            self.ring.overlay(lambda t: volume_frame(level + 1, len(LEVELS), t, not moved))
+            log(f"[KNOB] volume {level + 1}/{len(LEVELS)} (asked {arg})" + ("" if moved else " — no change"))
+            self.server.send(self.volume_line() + " asked")
 
     def toggle(self):
         self.awake = not self.awake
@@ -354,6 +392,7 @@ class Knob:
             elif self.tick is None or (self.tick.poll() is not None and time.time() - self.tick_t >= TICK_GAP_S):
                 self.tick, self.tick_t = play("tick_up" if delta > 0 else "tick_down"), time.time()
         log(f"[KNOB] volume {level + 1}/{len(LEVELS)}" + ("" if moved else " — limit"))
+        self.server.send(self.volume_line())
 
     def _battery_loop(self):
         """Own thread: a gauge read with retries takes up to ~0.3 s, the main loop must keep polling the button."""

@@ -74,6 +74,36 @@ curl -H "Authorization: Bearer $RASPIDR_API_TOKEN" -H 'Content-Type: application
   with its context. `--no-followup` turns the listening off.
 - Errors: 400 no text / too long / bad JSON, 401 wrong token, 404 / 405, 413 body over 16 KB, 502 TTS failed.
 
+## Live mode: a full duplex conversation
+
+With `--live` (`RASPIDR_LIVE=on` in `.env`) the wake word, the button or the Triki cap open a realtime session with
+xAI's voice model (`grok-voice-latest`) in place of the STT → Hermes → TTS pipeline. The model hears the microphone
+all the time, decides itself when a turn is over, answers in its own voice and can be interrupted. `src/live.py` also
+runs on its own, without the assistant: `.venv/bin/python src/live.py`.
+
+- **Sign-in** (`src/xai_auth.py`): `.venv/bin/python src/xai_auth.py login` on the Pi prints a link and a code (OAuth
+  device flow) and keeps the subscription's tokens in `~/.local/state/raspidr/xai.json`; the OAuth client id it
+  signs in as is a setting, `RASPIDR_XAI_CLIENT_ID`, not a part of the code. Without a sign-in the session
+  is paid through `XAI_API_KEY`; `RASPIDR_XAI_AUTH=auto|subscription|api-key` picks. Either way each session is opened
+  with a short-lived client secret.
+- **Audio** (`Duplex` in `live.py`): one loop on the codec's clock — a 20 ms microphone frame in, a 20 ms speaker
+  frame out. The microphone goes up as 16 kHz PCM; the answer comes down at 48 kHz, the card's own rate. `aplay`
+  starts before `arecord` and gets a 4 kB pipe, and microphone frames that pile up are dropped: inside the assistant's
+  process the loop used to fall behind at the start, and the hidden delay took the echo out of the canceller's reach.
+- **Echo** (`src/aec.py`, libspeexdsp through ctypes): what is played is subtracted from the microphone, delayed by
+  the speaker → microphone latency that `live.py --calibrate` measured (~120 ms, kept in
+  `~/.local/state/raspidr/live.json`). Measured: the speaker's own voice drops by 18–40 dB in the microphone, the
+  model doesn't hear itself and a person can talk over it.
+- **Tools** of the model: `end_conversation` (it hangs up after saying goodbye), `set_volume` (through the knob
+  service, in percent or a step up/down), `look` (a camera frame described by a second, vision model —
+  `RASPIDR_VISION_MODEL`, always paid through `XAI_API_KEY`: the voice model drops images), and xAI's own web search.
+  Its instructions also carry the date and time, the battery charge and the volume.
+- **In the assistant** (state `live`): the greeting plays while the session opens (~1.2–1.8 s), and what the
+  microphone heard meanwhile is sent once it is ready; the button hangs up; a minute of silence ends the call.
+- **Voice**: `RASPIDR_LIVE_VOICE` (default `luna`; any xAI voice). The greetings in `sounds/greetings/` are recorded
+  in the same voice by `src/tools/make_greetings.py` from `phrases.tsv`.
+- **Cost** (2027-01-01): 13–14 % of all cores during a call (2 % idle), 16 % with the camera running.
+
 ## Encoder: knob service
 
 `src/knob.py` is a separate process that owns the encoder, the ring, the volume and the UPS battery. Volume and the ring
@@ -182,11 +212,16 @@ utterance (PCM) → voice.stt(language auto-detected, prompt «хэй пидор
 | `api.py` | `/say` HTTP API for other agents (bearer token), runs inside the assistant |
 | `controls.py` | `KnobLink` — the assistant's side of the knob socket (acts as its ring and button); `InterruptButton` — GPIO23 directly / Enter on the Mac |
 | `hermes.py` | streaming Hermes client (stdlib, SSE) |
+| `live.py` | live mode: the duplex audio loop (`Duplex`), the realtime session with xAI's voice model and its tools (`Conversation`), a call in a thread for the assistant (`Call`); on its own — a conversation without the assistant, `--calibrate` |
+| `aec.py` | `EchoCanceller`: libspeexdsp's echo canceller and preprocessor through ctypes |
+| `xai_auth.py` | sign-in to the xAI subscription (device code), token store, client secrets for a session; `env()` — a setting from the environment or `.env` |
+| `camera.py` | `Camera`: `rpicam-vid` kept running during a call, `shot()` returns the newest frame at once |
 | `voice.py` | Groq/xAI STT and TTS, `api_key()` (environment or `.env` in the root); written by a separate session |
 | `tools/hwtest.py` | checks all hardware (I2C, UPS, ring, encoder, speakers, microphones) |
 | `tools/micmeter.py`, `tools/micprobe.py` | microphone levels on the ring; "which mic goes to which channel" |
 | `tools/record_samples.py` | records phrase samples, prompted by the ring → `recordings/` |
 | `tools/make_sounds.py` | procedural sounds (waiting drops, knob feedback) |
+| `tools/make_greetings.py` | records the greetings of `sounds/greetings/phrases.tsv` with an xAI voice (Mac, needs ffmpeg) |
 | `tools/triki_probe.py` | Triki token by hand: air watch (`--watch`, scan duty `--on/--off`), a streaming session with gestures, raw RX commands (`--cmd`) |
 | `tools/powerlog.py` | power draw from the battery: logs charge / volts / charger / CPU to a CSV, `report` turns stretches on battery into watts (≈, the gauge has no current sensor) |
 
@@ -206,6 +241,11 @@ encoder callbacks (pigpio), socket accept + one reader per client, Triki (asynci
   (`--keep-pulseaudio` leaves it alone).
 - The mixer is saved in `/etc/wm8960-soundcard/wm8960_asound.state`: `Speaker` 127, `Speaker AC/DC` 5, `DATSEL=1`
   (the only working microphone is recorded to both channels). The knob changes `Speaker` at runtime.
+- `dmix` and `dsnoop` run with `period_size 960` / `buffer_size 7680` (20 ms periods; before 2027-01-01 the default
+  of 6000 frames made the speaker → microphone latency 0.63 s, now ~0.12 s), and the microphone preamp
+  (`Left Input Boost Mixer LINPUT1`) is at +20 dB instead of +29 dB: at +29 the speaker's own voice clipped in the
+  microphone, which no echo canceller can undo. The wake word still scores 0.99 at +20. Backups next to the files:
+  `asound.conf.bak-period`, `wm8960_asound.state.bak-boost29`.
 - WAVs from Groq/xAI and the greetings are written as a "stream", with a garbage length in the header; duration is computed from the file size.
 
 ## Configuration
@@ -214,7 +254,8 @@ encoder callbacks (pigpio), socket accept + one reader per client, Triki (asynci
 variable is explained there. It is gitignored and shipped to the Pi by `deploy.sh` (mode 600):
 `PI_HOST`, `PI_DIR` (deploy target), `HERMES_API_URL`, `HERMES_API_KEY`, `HERMES_MODEL`, `GROQ_API_KEY`,
 `XAI_API_KEY` (also used by the training scripts), `RASPIDR_API_TOKEN`, `RASPIDR_API_PORT` (the `/say` API),
-`TRIKI_NAME` (the Triki token). No hosts or addresses are hardcoded anywhere else.
+`TRIKI_NAME` (the Triki token), `RASPIDR_WAKE_MODEL` (the wake word model), `RASPIDR_LIVE` and its `RASPIDR_LIVE_VOICE`,
+`RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL`, `RASPIDR_VISION_MODEL` (live mode). No hosts or addresses are hardcoded anywhere else.
 
 Main `src/assistant.py` flags: `--text "вопрос"` (question text, no microphone), `--no-wake`,
 `--leds knob|pi|console|off` (Pi default `knob`), `--gate-db 8` (0 — wake word models on every frame),
@@ -272,6 +313,9 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 | From end of utterance to the first sound of the answer | ~3–4 s for a simple question |
 
 ## Known issues and next steps
+
+- Live mode: the assistant takes more than 10 s to exit on SIGTERM while a call is open, so systemd kills it; the
+  voice model sometimes adds details of its own to the question it passes to `look`.
 
 - Groq TTS free tier: 10 requests/min; when the limit is hit we fall back to xAI (a different voice).
 - Only one of the two microphones works (hardware issue), recording is mono; see hardware.md.

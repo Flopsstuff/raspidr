@@ -2,11 +2,14 @@
 """
 Synthetic data via xAI TTS (https://docs.x.ai/developers/model-capabilities/audio/text-to-speech).
 
+    ../.venv-train/bin/python generate_xai.py --word alo_iris
+
 Key comes from the XAI_API_KEY env var or the project .env (gitignored).
-  data/xai/pos/ — «хэй пидор»: 28 voices × speed × delivery
-  data/xai/neg/ — same voices: similar phrases and ordinary speech (so "xAI voice" doesn't become a phrase cue)
-A rerun downloads only what is missing.
+  <word data>/xai/pos/ — the wake phrase: 28 voices × speed × delivery
+  <word data>/xai/neg/ — same voices: similar phrases and ordinary speech (so "xAI voice" doesn't become a phrase cue)
+The phrases of each word are in words.py. A rerun downloads only what is missing.
 """
+import argparse
 import itertools
 import json
 import os
@@ -15,25 +18,12 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import words
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "data", "xai")
 API = "https://api.x.ai/v1"
 
-POS = [  # (tag, text)
-    ("plain", "хэй пидор"),
-    ("excl", "Хэй, пидор!"),
-    ("quest", "Хей, пидор?"),
-    ("loud", "<loud>Хэй, пидор!</loud>"),
-    ("fast", "<fast>хэй пидор</fast>"),
-]
 POS_SPEEDS = (0.8, 0.95, 1.1, 1.3)
-NEG = [
-    "хэй", "пидор", "пидорас", "хэй пират", "хэй повар", "хэй пилот", "хэй подарок", "хэй привет",
-    "эй подожди", "хэй, дорогой", "пидор хэй", "окей гугл",
-    "включи музыку погромче", "какая завтра погода", "поставь будильник на семь утра",
-    "слушай, а ты сегодня что делаешь вечером", "я не знаю, давай потом решим",
-    "выключи свет в комнате", "пойдём пить чай", "это очень интересная идея",
-]
 NEG_SPEEDS = (0.9, 1.15)
 
 
@@ -74,16 +64,20 @@ def tts(k, text, voice, speed, path):
 
 
 def main():
+    p = argparse.ArgumentParser()
+    words.add_argument(p)
+    word = words.Word(p.parse_args().word)
+    out = word.xai
     k = key()
     req = urllib.request.Request(API + "/tts/voices", headers={"Authorization": f"Bearer {k}"})
     voices = [v["voice_id"] for v in json.load(urllib.request.urlopen(req))["voices"]]
     jobs = []
     for d in ("pos", "neg"):
-        os.makedirs(os.path.join(OUT, d), exist_ok=True)
-    for v, (tag, text), sp in itertools.product(voices, POS, POS_SPEEDS):
-        jobs.append((text, v, sp, os.path.join(OUT, "pos", f"xai_{v}_{tag}_s{sp}.mp3")))
-    for v, (i, text), sp in itertools.product(voices, enumerate(NEG), NEG_SPEEDS):
-        jobs.append((text, v, sp, os.path.join(OUT, "neg", f"xai_{v}_n{i:02d}_s{sp}.mp3")))
+        os.makedirs(os.path.join(out, d), exist_ok=True)
+    for v, (tag, text), sp in itertools.product(voices, word.xai_pos, POS_SPEEDS):
+        jobs.append((text, v, sp, os.path.join(out, "pos", f"xai_{v}_{tag}_s{sp}.mp3")))
+    for v, (i, text), sp in itertools.product(voices, enumerate(word.xai_neg), NEG_SPEEDS):
+        jobs.append((text, v, sp, os.path.join(out, "neg", f"xai_{v}_n{i:02d}_s{sp}.mp3")))
     todo = [j for j in jobs if not os.path.exists(j[3])]
     chars = sum(len(j[0]) for j in todo)
     print(f"{len(voices)} voices; {len(jobs)} jobs, {len(todo)} left (~{chars} chars, "
@@ -97,8 +91,8 @@ def main():
             fail += not ok
             if (done + fail) % 50 == 0:
                 print(f"  {done + fail}/{len(todo)} ({time.time() - t0:.0f} s)", flush=True)
-    print(f"done: {done}, errors {fail}; pos={len(os.listdir(os.path.join(OUT, 'pos')))}, "
-          f"neg={len(os.listdir(os.path.join(OUT, 'neg')))}")
+    print(f"done: {done}, errors {fail}; pos={len(os.listdir(os.path.join(out, 'pos')))}, "
+          f"neg={len(os.listdir(os.path.join(out, 'neg')))}")
 
 
 if __name__ == "__main__":

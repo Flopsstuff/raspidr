@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Dataset for the wake word «хэй пидор»: audio → augmentations → openWakeWord features (N, 16, 96).
+Dataset for a wake word: audio → augmentations → openWakeWord features (N, 16, 96).
 
-Positive sources:
-  ../hey-peedor/*.mp3        — user's TTS clips
-  ../hey-peedor/pi-rec/*.wav — live recordings from the speaker (_11.._15 — test only)
-  data/tts/pos/*.wav         — Piper + macOS say (generate_tts.py)
-Negatives (hard): data/tts/neg/*.wav, phrase fragments («хэй пи…», «…пидор»), clean background.
+    ../.venv-train/bin/python build_dataset.py --word alo_iris
+
+Positive sources (the folders of each word are in words.py):
+  <recordings>/*.mp3        — user's TTS clips
+  <recordings>/pi-rec/*.wav — live recordings from the speaker (_11.._15 — test only)
+  <word data>/tts/pos/*.wav — Piper + macOS say (generate_tts.py)
+  <word data>/xai/pos/*.mp3 — xAI voices (generate_xai.py)
+Negatives (hard): <word data>/{tts,xai}/neg, phrase fragments (its first and its second half), clean background.
 Background for mixing: data/noise/*.wav (room silence from the speaker) + synthetic noise.
 
-Output: data/features/{train_pos,train_neg,test_pos,test_pos_noisy,test_neg}.npy (float16)
+Output: <word data>/features/{train_pos,train_neg,test_pos,test_pos_noisy,test_neg}.npy (float16)
 """
+import argparse
 import glob
 import hashlib
 import os
@@ -22,10 +26,10 @@ import numpy as np
 from openwakeword.utils import AudioFeatures
 from scipy.signal import fftconvolve, resample
 
+import words
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
 DATA = os.path.join(HERE, "data")
-OUT = os.path.join(DATA, "features")
 SR = 16000
 WIN = 32000  # 2 s → exactly 16 feature frames
 TEST_PI = {"11", "12", "13", "14", "15"}  # live recording numbers used for test only
@@ -137,16 +141,20 @@ def to_i16(batch):
 # ---------------------------------------------------------------- assembly
 
 def main():
+    p = argparse.ArgumentParser()
+    words.add_argument(p)
+    word = words.Word(p.parse_args().word)
+    out = word.features
     t0 = time.time()
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(out, exist_ok=True)
     pool = load_noise_pool()
 
-    user_tts = sorted(glob.glob(os.path.join(ROOT, "hey-peedor", "*.mp3")))
-    pi = sorted(glob.glob(os.path.join(ROOT, "hey-peedor", "pi-rec", "*.wav")))
-    gen_pos = sorted(glob.glob(os.path.join(DATA, "tts", "pos", "*.wav")))
-    gen_neg = sorted(glob.glob(os.path.join(DATA, "tts", "neg", "*.wav")))
-    xai_pos = sorted(glob.glob(os.path.join(DATA, "xai", "pos", "*.mp3")))
-    xai_neg = sorted(glob.glob(os.path.join(DATA, "xai", "neg", "*.mp3")))
+    user_tts = sorted(glob.glob(os.path.join(word.recordings, "*.mp3")))
+    pi = sorted(glob.glob(os.path.join(word.recordings, "pi-rec", "*.wav")))
+    gen_pos = sorted(glob.glob(os.path.join(word.tts, "pos", "*.wav")))
+    gen_neg = sorted(glob.glob(os.path.join(word.tts, "neg", "*.wav")))
+    xai_pos = sorted(glob.glob(os.path.join(word.xai, "pos", "*.mp3")))
+    xai_neg = sorted(glob.glob(os.path.join(word.xai, "neg", "*.mp3")))
 
     def xai_is_test(p):
         return os.path.basename(p).split("_")[1] in TEST_XAI_VOICES
@@ -188,7 +196,7 @@ def main():
         x = phrase(p)
         for _ in range(3 if "/xai/" in p else 6):
             train_neg.append(place(augment_phrase(x), pool, rng.uniform(0.0, 1.0)))
-    # phrase fragments: head («хэй пи…») and tail («…пидор»)
+    # phrase fragments: the head (its first half) and the tail (its second half)
     heads, tails = [], []
     for p, _, _ in train_pos_src:
         x = phrase(p)
@@ -209,11 +217,11 @@ def main():
     for name, clips in (("train_pos", train_pos), ("train_neg", train_neg), ("test_pos", test_pos),
                         ("test_pos_noisy", test_pos_noisy), ("test_neg", test_neg)):
         f = feats.embed_clips(to_i16(clips), batch_size=64, ncpu=4)[:, -16:, :].astype(np.float16)
-        np.save(os.path.join(OUT, f"{name}.npy"), f)
+        np.save(os.path.join(out, f"{name}.npy"), f)
         print(f"  {name}: {f.shape} ({time.time() - t0:.0f} s)", flush=True)
 
     # list of test files — to re-listen and check with streaming eval
-    with open(os.path.join(OUT, "test_files.txt"), "w") as fh:
+    with open(os.path.join(out, "test_files.txt"), "w") as fh:
         fh.write("\n".join(["# pos"] + test_pos_src + ["# neg"] + test_neg_src) + "\n")
 
 

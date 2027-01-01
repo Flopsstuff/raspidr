@@ -39,6 +39,8 @@ arm_64bit=1
 dtoverlay=i2s-mmap
 dtoverlay=wm8960-soundcard
 #dtoverlay=w1-gpio         # removed 2026-09-27: no sensors, and w1_bus_master polled GPIO4 at ~30% of a core
+camera_auto_detect=0       # since 2027-01-01 (was 1): the auto-detection doesn't know this sensor
+dtoverlay=ov64a40,link-frequency=360000000,rotation=0
 ```
 
 ## Components
@@ -111,7 +113,8 @@ I2C buses: `/dev/i2c-1` (GPIO2/3, all devices are here), `/dev/i2c-2` (HDMI DDC,
 - The WM8960 is **write-only** over I2C: `i2cdetect -r` doesn't show it; with the driver loaded, the
   address shows up as `UU`.
 
-Microphones (soldered on the HAT, inputs `LINPUT1`/`RINPUT1`, boost +29 dB, `Capture` +12 dB).
+Microphones (soldered on the HAT, inputs `LINPUT1`/`RINPUT1`, boost +20 dB since 2027-01-01 — it was +29 dB,
+see [Audio on the Pi](architecture.md#audio-on-the-pi) — `Capture` +12 dB).
 According to the schematic of the Waveshare reference board (https://files.waveshare.com/upload/f/fa/WM8960_Audio_HAT_Schematic.pdf;
 the SB Components board appears to be a copy of it): two analog MEMS `AOS3729A`, powered directly from 3.3 V (not from
 `MICBIAS`), each through its own chain: MIC2 → L5 → C21 → `LINPUT1` (L), MIC1 → L3 → C14 → `RINPUT1` (R).
@@ -148,6 +151,27 @@ aplay -l
 aplay /usr/share/sounds/alsa/Front_Center.wav
 arecord -d 3 -f cd -t wav /tmp/test.wav && aplay /tmp/test.wav
 ```
+
+## Camera (Arducam 64 MP OwlSight, OV64A40)
+
+Connected to the CSI connector (22-pin, the narrow end of the 15 → 22 pin ribbon). Added on 2027-01-01.
+
+- The sensor is an **OV64A40** (I2C address `0x36` on the camera bus, chip id `56 64 41`), not the Sony sensor of the
+  older "Arducam 64MP": the `arducam-64mp` overlay fails with `chip id mismatch`. The overlay in `config.txt` above
+  is the one that works; `rotation=0` because the overlay's default of 180° shows the picture upside down with the
+  board mounted the way its silkscreen reads. Backup of the old file: `/boot/firmware/config.txt.bak-camera`.
+- Modes (`rpicam-hello --list-cameras`): 2312×1736 (binned, fast), 4624×3472 (16 MP, the whole field),
+  8000×6000 (48 MP, a crop of about 87 % of each side), 9248×6944 (64 MP, the whole field).
+- Autofocus has to be asked for: `--autofocus-mode auto --autofocus-on-capture` for a still,
+  `--autofocus-mode continuous` for video. Without it the picture is blurred.
+- Large stills need the preview forced small, or the buffers don't fit:
+  `--viewfinder-mode 2312:1736 --viewfinder-width 1156 --viewfinder-height 868`.
+- **64 MP doesn't fit next to the assistant**: the raw frame (~77 MB) and the processed one (~92 MB) must both be
+  contiguous in the 256 MB CMA pool. With the assistant running the allocation fails; with it stopped it works
+  sometimes (once at the first try, once at the fourth). 48 MP and 16 MP always work. Per pixel 64 MP is no sharper
+  than 48 MP in room light; 16 MP is softer but cleaner. The project uses 16 MP stills and 1156×868 frames for `look`.
+- During a live call `src/camera.py` keeps `rpicam-vid` running (MJPEG, 2 frames/s, into `/dev/shm`), which costs
+  about 8 % of one core; a single `rpicam-still` would take 4 s per picture.
 
 ## UPS-Lite battery (CW2015)
 

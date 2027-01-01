@@ -117,7 +117,8 @@ def main():
 
     pos, hard = load(feat, "train_pos"), load(feat, "train_neg")
     sets = {k: load(feat, k) for k in ("test_pos", "test_pos_noisy", "test_neg")}
-    acav = load_acav(sorted(glob.glob(os.path.join(DATA, "acav_*.npy")))[0], args.acav_rows, rng)
+    # several downloads may lie side by side (acav_<rows>.npy): the biggest one is the one meant
+    acav = load_acav(max(glob.glob(os.path.join(DATA, "acav_*.npy")), key=os.path.getsize), args.acav_rows, rng)
     # which test positives are live recordings from the speaker (same order as in build_dataset.py)
     with open(os.path.join(feat, "test_files.txt")) as fh:
         lines = fh.read().split("# neg")[0].splitlines()[1:]

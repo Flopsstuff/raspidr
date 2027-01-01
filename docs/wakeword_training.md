@@ -135,7 +135,8 @@ On a machine with a GPU (tried on WSL2 with an RTX 3080, Python 3.12, current to
 `pip install --no-deps openwakeword` (its `tflite-runtime` dependency has no build for Python 3.12) plus
 `onnxruntime scipy scikit-learn tqdm requests onnx onnxscript`; `ffmpeg` from `imageio-ffmpeg`, linked into the venv's
 `bin`. The whole cycle takes about 6 minutes there (build 3.5, training 2.5) against 20 on the Mac, and 12 GB of ACAV
-(3.9 M windows, `download_negatives.py --gb 12`) fit in memory.
+(3.9 M windows, `download_negatives.py --gb 12`) fit in memory. Each download is a file of its own
+(`acav_<rows>.npy`); `train.py` takes the biggest one in `training/data/`.
 
 ### «алё, Ирис» (`alo_iris`), trial run on 2027-01-01
 

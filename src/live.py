@@ -529,6 +529,7 @@ class Conversation:
             try:
                 await self.over.wait()
             finally:
+                tasks += self.tasks  # tool calls under way: their threads go on alone, nothing waits for them
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -691,10 +692,10 @@ class Conversation:
             output = {"ok": True}
             self.end_after_answer = True  # watch() ends it when the goodbye has been played
         elif name == "set_volume":
-            output = await self.loop.run_in_executor(None, self.set_volume, arguments)
+            output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")
         elif name == "look":
-            output = await self.loop.run_in_executor(None, self.look, arguments)
+            output = await self.in_thread(self.look, arguments)
             log(f"[LIVE] look → {json.dumps(output, ensure_ascii=False)[:300]}")
         else:
             output = {"error": f"no such tool: {name}"}

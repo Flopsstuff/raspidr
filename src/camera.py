@@ -33,6 +33,8 @@ class Camera:
         base = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
         self.dir = pathlib.Path(base) / f"raspidr-look-{os.getpid()}"
         self.proc = None
+        self.lock = threading.Lock()  # start() and close() come from different threads
+        self.closed = False  # close() is final: a `look` still under way must not start the camera again
         self.first_at = None  # when the first whole frame was seen
         self.last = ""  # the last line rpicam-vid said, for the error
         self.cmd = ["rpicam-vid", "-n", "-t", "0", "--codec", "mjpeg", "--segment", "1", "--wrap", str(FILES),
@@ -44,13 +46,18 @@ class Camera:
         return shutil.which("rpicam-vid") is not None
 
     def start(self):
-        """Starts rpicam-vid; its first frame comes about three seconds later (shot() waits for it)."""
-        if self.proc is None or self.proc.poll() is not None:
-            self.dir.mkdir(mode=0o700, exist_ok=True)
-            self.first_at = None
-            self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.PIPE)
-            threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
+        """Starts rpicam-vid; its first frame comes about three seconds later (shot() waits for it). Returns the
+        process. Raises RuntimeError once the camera has been closed."""
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("the camera is closed")
+            if self.proc is None or self.proc.poll() is not None:
+                self.dir.mkdir(mode=0o700, exist_ok=True)
+                self.first_at = None
+                self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.PIPE)
+                threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
+            return self.proc
 
     def _drain(self, proc):
         """Reads what rpicam-vid says, so that its pipe never fills."""
@@ -79,11 +86,13 @@ class Camera:
     def shot(self):
         """A photo as JPEG bytes: the newest frame, no older than FRESH. Raises RuntimeError when the camera gives
         none."""
-        self.start()
+        proc = self.start()
         deadline = time.monotonic() + START_WAIT
         while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"the camera stopped: {self.last or f'exit code {self.proc.returncode}'}")
+            if self.closed:
+                raise RuntimeError("the camera is closed")
+            if proc.poll() is not None:
+                raise RuntimeError(f"the camera stopped: {self.last or f'exit code {proc.returncode}'}")
             frame = self._newest()
             if frame:
                 if self.first_at is None:
@@ -94,14 +103,17 @@ class Camera:
         raise RuntimeError(f"the camera gave no frame within {START_WAIT:g} s" + (f" ({self.last})" if self.last else ""))
 
     def close(self):
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
+        """Stops the camera for good."""
+        with self.lock:
+            self.closed = True
+            proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
             try:
-                self.proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.proc = None
+                proc.kill()
+                proc.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

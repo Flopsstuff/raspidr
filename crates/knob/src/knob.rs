@@ -326,6 +326,9 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         // the only timer of the knob itself: armed while the button is held and not yet a long press
         let long_press = button.deadline().map(|at| Instant::now() + Duration::from_nanos(at.saturating_sub(mono_ns())));
         tokio::select! {
+            // in this order: after a stall (amixer, a goodbye sound) a release that is already queued must be
+            // seen before the long-press timer, or a short press would turn into a long one
+            biased;
             edge = req.read_edge_event() => match decoder.decode(&edge?) {
                 Some(Input::Step(delta)) => knob.turn(delta).await,
                 Some(Input::Button { down, t_ns }) => {

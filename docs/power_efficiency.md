@@ -174,11 +174,28 @@ The current daemon samples GPIO continuously, and `knob.py` additionally polls t
 The unused `w1-gpio` overlay no longer claims GPIO4 (removed 2026-09-27). Long press, double click, quadrature decoding and
 the charger debounce can all be implemented from timestamped edge events without periodic polling.
 
+**Result (2027-01-01, available as `RASPIDR_KNOB=rust`).** The third design: `crates/knob`, a Rust port of the knob
+service on GPIO character device edge events (see [architecture](architecture.md#encoder-knob-service)). CPU time of
+the processes on the Pi, idle, wake word on:
+
+| | CPU of one core | RSS |
+|---|---|---|
+| `knob.py` (with the ring thread and the Triki scan) | 3.8% | 12–23 MB |
+| `pigpiod` | 5.2% | 1.6 MB |
+| `raspidr-knob` | 0 between battery reads: no context switches in 20 s | 0.5–0.7 MB |
+
+Over 335 s with a tour of all ring modes and the knob in use it took 0.21 s of CPU. Part of what `knob.py` spent
+went into scanning for the Triki token (0.2 s every second), which the Rust knob doesn't do, so the two rows are not
+the same work. **Not measured yet: the battery drain** — the number that decides, see "How to measure".
+
 ### Make the LED loop event-driven
 
 The ring render thread wakes at 25 FPS even when the ring is off, although identical frames are not written to SPI. It could
 sleep indefinitely for static states and wake on a mode change, overlay, badge change or animation deadline. This is a small
 optimization compared with wake-word inference and GPIO sampling.
+
+**Result (2027-01-01).** Done in the Rust knob: the ring task draws at 25 FPS only while a mode animates, an overlay
+runs or a fade-out is in progress, and has no timer otherwise. `leds.py` is unchanged.
 
 ### Review headless OS configuration
 

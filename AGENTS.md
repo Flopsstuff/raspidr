@@ -17,6 +17,9 @@ architecture, hardware quirks and wake word training are documented there.
   With `RASPIDR_LIVE=on` the wake word opens a full duplex conversation with xAI's voice model instead of the
   STT → Hermes → TTS pipeline: `src/live.py` (audio loop, session, tools), `src/aec.py` (echo canceller),
   `src/xai_auth.py` (sign-in to the xAI subscription), `src/camera.py` (the `look` tool).
+- `crates/knob/` — `raspidr-knob`, the knob service in Rust (Cargo workspace in the repo root): the same encoder,
+  ring, volume, battery and socket protocol as `src/knob.py`, without the Triki token, on kernel edge interrupts —
+  no pigpiod, no polling. The Pi runs it in place of `knob.py` when `.env` says `RASPIDR_KNOB=rust`.
 - `src/tools/` — hardware checks (`hwtest.py`), microphone probes, sample recorder, procedural sounds.
 - `training/` — wake word training (Python 3.11 venv `.venv-train` with torch 2.2.2 and `numpy<2` on the Mac, or a
   GPU machine); every script takes `--word`, the phrases of each word are in `training/words.py`.
@@ -29,11 +32,16 @@ architecture, hardware quirks and wake word training are documented there.
 .venv/bin/python src/assistant.py --text "Привет"   # Mac: Hermes + TTS without a microphone
 ./deploy.sh [--install] [--restart] [--logs]        # sync to the Pi / raspidr.sh install / restart / follow journal
 ./raspidr.sh install|uninstall|start|stop|restart|status|logs   # on the Pi: systemd units raspidr-knob, raspidr-assistant
+./raspidr.sh knob                                    # on the Pi: switch only the knob unit to what RASPIDR_KNOB says
+cargo test                                           # Mac: the pure parts of crates/knob (decoders, protocol, ring frames)
+cargo pi                                             # Mac: static arm64 binary of raspidr-knob (deploy.sh does it too)
 curl -H "Authorization: Bearer $RASPIDR_API_TOKEN" --data-binary 'Текст' http://$PI_HOST:8765/say   # speak via the API
 npm run docs:dev                                     # docs preview
 ```
 
-There is no test suite; `src/tools/hwtest.py` is a manual hardware check on the Pi.
+The Python code has no test suite; `src/tools/hwtest.py` is a manual hardware check on the Pi. `crates/knob` has unit
+tests, and its ring is checked frame by frame against `src/leds.py`: after changing an animation there, rerun
+`python3 crates/knob/tests/golden/gen.py` and port the change to `crates/knob/src/frames.rs`.
 
 ## Conventions
 
@@ -49,5 +57,7 @@ There is no test suite; `src/tools/hwtest.py` is a manual hardware check on the 
 - PulseAudio grabs the sound card → `assistant.py` stops it on start; ALSA dmix/dsnoop share the device.
 - `numpy<2` on the Pi (tflite-runtime 2.14), `OPENBLAS_NUM_THREADS=1` (set in code) or CPU goes to ~300%.
 - Restarting by hand: `pkill -f` patterns must not match the ssh command line itself — use `[a]ssistant`, `[k]nob`.
-- The ring (SPI) and the encoder belong to `knob.py`; anything else that drives them directly (`wakeword.py`,
-  `hwtest.py`, `assistant.py --leds pi`) conflicts with it.
+- The ring (SPI) and the encoder belong to the knob service (`knob.py` or `raspidr-knob`); anything else that drives
+  them directly (`wakeword.py`, `hwtest.py`, `assistant.py --leds pi`) conflicts with it.
+- With `RASPIDR_KNOB=rust` pigpiod is stopped and disabled: `hwtest.py` and the Python knob need
+  `sudo systemctl start pigpiod` first.

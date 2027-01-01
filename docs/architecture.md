@@ -19,7 +19,7 @@ wake word training: [wakeword_training.md](wakeword_training.md).
  │   src/assistant.py — state machine                           │        ┌─ cloud ──────────────────────────┐
  │   Player / LoopPlayer ─ aplay (dmix) ─ TPA3118 speakers      │ HTTPS  │ Groq: STT whisper-large-v3-turbo │
  │   ↕ unix socket (ring modes / press, wake on|off)            │ ─────► │       TTS orpheus-v1 (troy)      │
- │   src/knob.py — encoder (pigpiod), leds.Ring (SPI), amixer   │        │ xAI:  TTS (fallback, leo)        │
+ │   knob service — encoder, LED ring (SPI), amixer, battery    │        │ xAI:  TTS (fallback, leo)        │
  │     └ src/triki.py — Triki BLE token (bleak → BlueZ)  ◄ BLE ─┼─ Żabka Triki cap (wireless knob)       │
  └──────────────────────────────────────────────────────────────┘        │                                  │
  Mac (development): code, wake word training, deploy.sh → rsync          └──────────────────────────────────┘
@@ -107,8 +107,22 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
 
 ## Encoder: knob service
 
-`src/knob.py` is a separate process that owns the encoder, the ring, the volume and the UPS battery. Volume and the ring
-keep working while the assistant restarts or is down; the assistant reconnects on its own and resends its ring mode.
+The knob service is a separate process that owns the encoder, the ring, the volume and the UPS battery. Volume and the
+ring keep working while the assistant restarts or is down; the assistant reconnects on its own and resends its ring mode.
+
+It exists twice, with the same behavior and the same socket protocol; `RASPIDR_KNOB` in `.env` picks the one the
+`raspidr-knob` unit runs:
+
+| | `python` (default) — `src/knob.py` | `rust` — `crates/knob`, binary `bin/raspidr-knob` |
+|---|---|---|
+| pins | `pigpiod` samples them every 10 µs, the button is polled at 50 Hz | kernel edge interrupts (GPIO character device); press / double click / long press from the kernel's timestamps, the only timer runs while the button is held |
+| ring | a thread at 25 FPS, always | drawn only while something moves; static — no timer at all |
+| at idle (2027-01-01) | `knob.py` 3.8% + `pigpiod` 5.2% of a core, ~20 MB | nothing wakes it between the battery reads (one a minute); 0.5–0.7 MB, one thread |
+| Triki token | yes | no |
+| thresholds | in the code | `RASPIDR_SHUTDOWN_VOLTS` (3.6), `RASPIDR_LOW_BATTERY` (15) in `.env` |
+
+The Rust knob is not a rewrite of the behavior: its ring is checked frame by frame against `leds.py`
+(`crates/knob/tests/golden`), and the table below holds for both.
 
 | Action | What happens | Ring | Sound (`sounds/knob/`) |
 |---|---|---|---|
@@ -118,7 +132,7 @@ keep working while the assistant restarts or is down; the assistant reconnects o
 | short press | assistant busy — interrupt; idle — start listening without the wake word | (the assistant's own animations) | — |
 | double click (within 0.4 s) | shows the battery charge; the first click still goes out as a press right away, the second as `double`, which drops the listening the first one started | charge bar red (empty) → green (full), holds 2.5 s | `battery`: one soft note |
 | battery below 15%, not charging | stays until above 18% or the charger is plugged in | **steady** amber LED 0 on top of everything | `battery_low`: two low notes, once |
-| cell below 3.55 V on battery, `SHUTDOWN_READS` reads in a row, one per `BATTERY_POLL_S` | clean `sudo systemctl poweroff`; the gauge's % is not trusted near empty (on 2026-09-27 it showed 0% an hour before the cell hit 2.83 V and the Pi died without a shutdown; 3.55 V leaves ~1 h in the cell) | the ring drains amber over and over | `battery_low`, then `power_off` |
+| cell below 3.55 V (Rust knob: `RASPIDR_SHUTDOWN_VOLTS`, 3.6 V by default) on battery, `SHUTDOWN_READS` reads in a row, one per `BATTERY_POLL_S` | clean `sudo systemctl poweroff`; the gauge's % is not trusted near empty (on 2026-09-27 it showed 0% an hour before the cell hit 2.83 V and the Pi died without a shutdown; 3.55 V leaves ~1 h in the cell) | the ring drains amber over and over | `battery_low`, then `power_off` |
 | charger plugged in / out (GPIO4) | — | green fills the ring from LED 0 both ways / a full amber ring drains back | `power_on` / `power_off`: three notes up / down |
 
 The battery is read from the UPS-Lite CW2015 gauge (I2C `0x62`) every `BATTERY_POLL_S` seconds (`src/knob.py`); charger changes come from the power-good
@@ -130,12 +144,15 @@ Protocol — unix socket `KNOB_SOCKET` (default `/tmp/raspidr-knob.sock`), one t
 
 ```
 assistant → knob:  mode off|greet|listen|think|think_long|speak|error
+                   volume 12 | +2 | -3  (a level 1..24 or steps; the ring shows the bar, no tick)
 knob → assistant:  wake on | wake off   (right after connecting and on every toggle)
                    press                (short press)
                    double               (second click of a double click)
                    summon               (Triki button: busy — interrupt, idle — greeting + listening)
                    battery 73|unknown charger|battery
                                         (right after connecting and whenever the rounded % or the power source changes)
+                   volume 12 24         (level and number of levels: right after connecting and on every turn)
+                   volume 12 24 asked   (the answer to `volume`, once it has been applied)
 ```
 
 When the assistant disconnects, the ring goes to `off`. `assistant.py --leds pi` drives the ring and the button directly
@@ -230,6 +247,24 @@ Threads in `assistant.py`: main (reads the microphone in 80 ms frames, never blo
 TTS worker, player, background player, knob socket. In `knob.py`: main (button polling 50 Hz, volume), ring animation,
 encoder callbacks (pigpio), socket accept + one reader per client, Triki (asyncio loop; hands events to main via a queue).
 
+### The Rust knob (`crates/knob/src/`)
+
+One process, one thread (a tokio current-thread runtime): the main loop, the ring, the battery reader and the socket
+clients are tasks that sleep in the same `epoll` until a pin, the socket or a timer wakes them.
+
+| File | What it does |
+|---|---|
+| `main.rs` | `raspidr-knob` (the service), `--dry-run` (watch and answer the assistant, change nothing — safe next to a running knob on another `KNOB_SOCKET`), `probe` (print steps, presses and the charger: a hardware check) |
+| `knob.rs` | the service loop: volume, wake word toggle, battery, low battery and the poweroff — the port of `Knob` in `knob.py` |
+| `gpio.rs` | the four lines (27, 22, 23, 4) as kernel edge events: pull-ups, a 10 ms debounce on the button and 50 ms on the charger pin, none on A/B |
+| `inputs.rs` | pure decoders: quadrature table, button gestures from edge timestamps |
+| `ring.rs`, `frames.rs` | the ring's state and renderer; the frame functions of `leds.py` |
+| `spi.rs`, `ws2812.rs` | the ring over `/dev/spidev0.0` (the waveform rpi_ws281x makes: 2.4 MHz, 3 SPI bits per LED bit); puts GPIO10 back to SPI MOSI before a frame |
+| `gauge.rs` | CW2015 over `/dev/i2c-1`, with retries |
+| `server.rs` | the unix socket, one reader and one writer task per client |
+| `volume.rs`, `sound.rs` | `amixer` and `aplay`, started only on a gesture |
+| `config.rs`, `state.rs`, `log.rs` | `.env` settings, `~/.config/raspidr/knob.json`, log lines in the format of `knob.py` |
+
 ## Audio on the Pi
 
 - ALSA `default` = asym: capture via `dsnoop`, playback via `dmix` (`/etc/wm8960-soundcard/asound.conf`), so
@@ -270,14 +305,19 @@ Main `src/assistant.py` flags: `--text "вопрос"` (question text, no microp
 .venv/bin/python src/assistant.py --text "Привет, кто ты?"
 .venv/bin/python src/assistant.py --no-wake          # Mac microphone via ffmpeg
 
-./deploy.sh              # rsync to $PI_HOST:~/$PI_DIR (without .git, .venv*, training, hey-peedor, recordings)
+./deploy.sh              # rsync to $PI_HOST:~/$PI_DIR (without .git, .venv*, training, hey-peedor, recordings);
+                         # with RASPIDR_KNOB=rust also builds the Rust knob and ships it as bin/raspidr-knob
+
+cargo test               # the Rust knob's unit tests (Mac)
+cargo pi                 # its static arm64 binary: rustup target add aarch64-unknown-linux-musl, once
 ./deploy.sh --install    # + raspidr.sh install on the Pi
 ./deploy.sh --restart    # + raspidr.sh restart
 ./deploy.sh --logs       # follow the journal of both services
 ```
 
 On the Pi both processes run as systemd units, `raspidr-knob` and `raspidr-assistant` (`User=` the deploying user,
-`Restart=always`, started at boot after `pigpiod` and `wm8960-soundcard`). A third unit, `raspidr-wifi-guard` (root,
+`Restart=always`, started at boot after `wm8960-soundcard` and, for the Python knob, `pigpiod`; with
+`RASPIDR_KNOB=rust` the knob unit runs `bin/raspidr-knob` and `install` stops and disables `pigpiod`). A third unit, `raspidr-wifi-guard` (root,
 runs once per boot), reloads the Wi-Fi driver or reboots when the chip's firmware failed to load and `wlan0` never
 appeared (see [hardware](hardware.md#gotchas-and-observations)). `raspidr.sh` in the project root manages them
 and is shipped with the code:
@@ -288,9 +328,10 @@ and is shipped with the code:
 ./raspidr.sh start | stop | restart | status
 ./raspidr.sh logs [-f]   # journalctl -u raspidr-knob -u raspidr-assistant
 ./raspidr.sh journal     # only the journal settings (also part of install)
+./raspidr.sh knob        # only the knob: rewrite its unit for RASPIDR_KNOB and restart it, the assistant keeps running
 ```
 
-Memory limits: `MemoryMax=320M` for the assistant and `48M` for the knob, so a runaway process is reclaimed or killed
+Memory limits: `MemoryMax=320M` for the assistant and `96M` for the knob (`32M` for the Rust one), so a runaway process is reclaimed or killed
 inside its unit instead of dragging the whole Pi into swap (once this hung the Pi: Wi-Fi dropped, only a power cycle
 helped). The Raspberry Pi firmware disables the memory cgroup (`cgroup_disable=memory`), so `install` appends
 `cgroup_enable=memory` to `/boot/firmware/cmdline.txt` (backup `cmdline.txt.bak`); it takes effect after a reboot.
@@ -325,5 +366,7 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 - The wake word model sometimes triggers on «хэй пират», «хэй привет», «хэй, дорогой» ("hey pirate", "hey hi", "hey, dear"); see wakeword_training.md.
 - Memory: 164–204 MB; could be reduced by replacing Silero VAD (onnxruntime) with an energy-based detector, or by moving
   the wake word + VAD into a native service.
-- The encoder could be read by the kernel (`rotary-encoder` / `gpio-key` overlays) instead of `pigpiod` (~4.5% CPU),
-  but the UPS power-good GPIO4 also goes through pigpiod.
+- The Rust knob has no Triki token: Bluetooth is meant to come back as a separate thing that is switched on by
+  voice for a couple of minutes, not as a scan that runs all the time.
+- The Rust knob's charger animation, low battery indicator and poweroff are written but were not yet seen on the
+  hardware (2027-01-01); the battery drain without `pigpiod` is not measured yet either.

@@ -14,8 +14,12 @@ architecture, hardware quirks and wake word training are documented there.
 - `src/` — runs on the Pi. Entry point `src/assistant.py` (state machine: wake word → greeting → listen →
   Groq STT → Hermes stream → Groq TTS). `src/knob.py` is a separate process that owns the encoder, the LED ring,
   the volume and the Triki BLE token (`src/triki.py`, a wireless knob); the assistant talks to it over a unix socket. `src/wakeword.py` is also a standalone detector.
+  With `RASPIDR_LIVE=on` the wake word opens a full duplex conversation with xAI's voice model instead of the
+  STT → Hermes → TTS pipeline: `src/live.py` (audio loop, session, tools), `src/aec.py` (echo canceller),
+  `src/xai_auth.py` (sign-in to the xAI subscription), `src/camera.py` (the `look` tool).
 - `src/tools/` — hardware checks (`hwtest.py`), microphone probes, sample recorder, procedural sounds.
-- `training/` — wake word training (Mac only, Python 3.11 venv `.venv-train` with torch 2.2.2 and `numpy<2`).
+- `training/` — wake word training (Python 3.11 venv `.venv-train` with torch 2.2.2 and `numpy<2` on the Mac, or a
+  GPU machine); every script takes `--word`, the phrases of each word are in `training/words.py`.
 - `models/`, `sounds/` — binary assets tracked with Git LFS.
 - `docs/` — VitePress site (`npm run docs:dev` / `docs:build`), published to GitHub Pages by `.github/workflows/docs.yml`.
 

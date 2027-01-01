@@ -3,8 +3,8 @@
 Streaming evaluation of the model on whole files — the same way wakeword.py sees it on the speaker:
 audio in 80 ms frames → openWakeWord features → model, taking the max score per file.
 
-    ../.venv-train/bin/python eval_stream.py [--model ../models/hey_peedor.npz] [files/dirs ...]
-Without files — test files from data/features/test_files.txt (positives and negatives).
+    ../.venv-train/bin/python eval_stream.py [--word alo_iris] [--model ../models/alo_iris.npz] [files/dirs ...]
+Without files — the word's test files from <word data>/features/test_files.txt (positives and negatives).
 """
 import argparse
 import glob
@@ -18,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 from wakeword import FRAME, NpzModel  # noqa: E402
 from build_dataset import load  # noqa: E402
+import words  # noqa: E402
 
 
 def stream_max(model, feats, audio):
@@ -35,10 +36,13 @@ def stream_max(model, feats, audio):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--model", default=os.path.join(os.path.dirname(HERE), "models", "hey_peedor.npz"))
+    words.add_argument(p)
+    p.add_argument("--model", help="default: models/<word>.npz")
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("paths", nargs="*")
     args = p.parse_args()
+    word = words.Word(args.word)
+    args.model = args.model or os.path.join(os.path.dirname(HERE), "models", f"{word.name}.npz")
 
     groups = {}
     if args.paths:
@@ -47,16 +51,16 @@ def main():
             files += sorted(glob.glob(os.path.join(x, "*.*"))) if os.path.isdir(x) else [x]
         groups["files"] = files
     else:
-        text = open(os.path.join(HERE, "data", "features", "test_files.txt")).read()
+        text = open(os.path.join(word.features, "test_files.txt")).read()
         pos, neg = text.split("# neg")
         pos = [ln for ln in pos.splitlines()[1:] if ln.strip()]
         groups["live (test)"] = [f for f in pos if "pi-rec" in f]
-        groups["your TTS (test)"] = [f for f in pos if "/hey-peedor/tts-" in f]
-        groups["Piper/say (test)"] = [f for f in pos if "/data/tts/pos/" in f]
-        groups["xAI unseen voices (test)"] = [f for f in pos if "/data/xai/pos/" in f]
+        groups["your TTS (test)"] = [f for f in pos if f.startswith(word.recordings) and f.endswith(".mp3")]
+        groups["Piper/say (test)"] = [f for f in pos if f.startswith(word.tts)]
+        groups["xAI unseen voices (test)"] = [f for f in pos if f.startswith(word.xai)]
         neg = [ln for ln in neg.splitlines() if ln.strip()]
-        groups["similar phrases Piper/say (test, must NOT)"] = [f for f in neg if "/data/tts/" in f]
-        groups["speech by unseen xAI voices (test, must NOT)"] = [f for f in neg if "/data/xai/" in f]
+        groups["similar phrases Piper/say (test, must NOT)"] = [f for f in neg if f.startswith(word.tts)]
+        groups["speech by unseen xAI voices (test, must NOT)"] = [f for f in neg if f.startswith(word.xai)]
 
     model = NpzModel(args.model)
     for name, files in groups.items():

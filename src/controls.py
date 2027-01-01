@@ -25,6 +25,8 @@ class KnobLink:
         self.awake = threading.Event()  # wake word and microphone on (long press toggles)
         self.awake.set()
         self.battery = None  # (percent or None — the gauge doesn't answer, charging) from the knob; None — no word yet
+        self.volume = None  # (level 1.., levels) from the knob; None — no word yet
+        self.volume_news = threading.Event()  # the knob has just said the volume
         self.mode = "off"
         self.sock = None
         self.lock = threading.Lock()
@@ -40,6 +42,14 @@ class KnobLink:
 
     def log(self, msg):
         print(msg, flush=True)
+
+    def set_volume(self, arg, timeout=1.5):
+        """Asks the knob for a volume: a level "1".."24", or steps "+2" / "-3". Returns (level, levels) as the knob
+        answered, or None when it did not (no knob, an old knob)."""
+        self.volume_news.clear()
+        with self.lock:
+            self._send(f"volume {arg}")
+        return self.volume if self.volume_news.wait(timeout) else None
 
     # ------------------------------------------------------------ connection
 
@@ -92,6 +102,11 @@ class KnobLink:
             self.awake.set()
         elif line == "wake off":
             self.awake.clear()
+        elif line.startswith("volume "):
+            parts = line.split()[1:3]
+            if len(parts) == 2 and all(part.isdigit() for part in parts):
+                self.volume = (int(parts[0]), int(parts[1]))
+                self.volume_news.set()
         elif line.startswith("battery "):
             _, soc, power = (line.split() + ["", ""])[:3]
             self.battery = (int(soc) if soc.isdigit() else None, power == "charger")

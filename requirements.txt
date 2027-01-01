@@ -1,4 +1,7 @@
 openwakeword>=0.6
+# live mode (src/live.py): the realtime session with xAI. It also needs the system packages libspeexdsp1 (echo
+# canceller, src/aec.py) and rpicam-apps-lite (the `look` tool, src/camera.py) — both come with Raspberry Pi OS
+websockets>=10
 # tflite-runtime 2.14 (the only build for aarch64/py3.11) is built against numpy 1.x
 numpy<2; platform_machine == "aarch64"
 # NeoPixel ring over SPI — Pi only

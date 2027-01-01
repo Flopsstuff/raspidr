@@ -27,8 +27,10 @@ name prefix to catch (default "Triki"; empty — off).
 
 Unix socket (controls.KNOB_SOCKET), newline-separated text:
     assistant → knob:  mode <leds mode>
+                       volume <level> | +<steps> | -<steps>  (level 1..24; the ring shows the bar, no tick)
     knob → assistant:  wake on | wake off  (on connect and on every toggle), press, double, summon,
-                       battery <percent>|unknown charger|battery  (on connect and whenever it changes)
+                       battery <percent>|unknown charger|battery  (on connect and whenever it changes),
+                       volume <level> <levels>  (on connect, on every turn and as the answer to `volume`)
 """
 import json
 import os
@@ -104,6 +106,15 @@ class Volume:
         """±1 level. Returns False at the end of the range."""
         new = self.level + delta
         if not 0 <= new < len(LEVELS):
+            return False
+        self.level = new
+        subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])])
+        return True
+
+    def set(self, level):
+        """To a level 0..len(LEVELS)-1, clamped. Returns False when that is where it already was."""
+        new = max(0, min(len(LEVELS) - 1, level))
+        if new == self.level:
             return False
         self.level = new
         subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])])
@@ -280,7 +291,7 @@ class Knob:
         self.charging = self.encoder.charging()
         self.battery_now = threading.Event()  # poll right away (charger plugged in/out)
         self.battery_sent = None
-        self.server = Server(KNOB_SOCKET, self.on_line, lambda: [self.wake_line(), self.battery_line()],
+        self.server = Server(KNOB_SOCKET, self.on_line, lambda: [self.wake_line(), self.battery_line(), self.volume_line()],
                              lambda: self.ring.set_mode("off"))
         log(f"[KNOB] volume {self.volume.level + 1}/{len(LEVELS)}, wake word "
             + ("on" if self.awake else "OFF") + f", socket {KNOB_SOCKET}; power: "
@@ -290,6 +301,9 @@ class Knob:
 
     def wake_line(self):
         return "wake on" if self.awake else "wake off"
+
+    def volume_line(self):
+        return f"volume {self.volume.level + 1} {len(LEVELS)}"
 
     def battery_line(self):
         """The charge is unknown when the gauge doesn't answer; the charger pin (GPIO4) is always known."""
@@ -307,6 +321,14 @@ class Knob:
         cmd, _, arg = line.partition(" ")
         if cmd == "mode" and arg in MODES:
             self.ring.set_mode(arg)
+        elif cmd == "volume" and re.fullmatch(r"[+-]?\d+", arg):
+            # from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
+            wanted = self.volume.level + int(arg) if arg[0] in "+-" else int(arg) - 1
+            moved = self.volume.set(wanted)
+            level = self.volume.level
+            self.ring.overlay(lambda t: volume_frame(level + 1, len(LEVELS), t, not moved))
+            log(f"[KNOB] volume {level + 1}/{len(LEVELS)} (asked {arg})" + ("" if moved else " — no change"))
+            self.server.send(self.volume_line())
 
     def toggle(self):
         self.awake = not self.awake
@@ -354,6 +376,7 @@ class Knob:
             elif self.tick is None or (self.tick.poll() is not None and time.time() - self.tick_t >= TICK_GAP_S):
                 self.tick, self.tick_t = play("tick_up" if delta > 0 else "tick_down"), time.time()
         log(f"[KNOB] volume {level + 1}/{len(LEVELS)}" + ("" if moved else " — limit"))
+        self.server.send(self.volume_line())
 
     def _battery_loop(self):
         """Own thread: a gauge read with retries takes up to ~0.3 s, the main loop must keep polling the button."""

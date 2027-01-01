@@ -181,8 +181,9 @@ def tts_groq_once(text):
 
 
 class Assistant:
+    # "live": a live conversation (src/live.py) draws the ring itself, through the same knob link
     MODES = {"idle": "off", "greet": "greet", "listen": "listen", "think": "think", "speak": "speak",
-             "announce": "speak", "error": "error"}
+             "announce": "speak", "error": "error", "live": None}
 
     def __init__(self, args):
         self.args = args
@@ -201,6 +202,7 @@ class Assistant:
         self.job = None
         self.announcements = queue.Queue()  # /say requests waiting for the speaker to be free
         self.announce = None  # the one being spoken
+        self.call = None  # --live: the conversation with xAI's voice model under way (live.Call)
 
     # ------------------------------------------------------------ helpers
 
@@ -211,15 +213,28 @@ class Assistant:
         if state != self.state:
             self.log(f"[{state.upper()}]")
         self.state, self.state_t = state, time.time()
-        self.ring.set_mode(self.MODES[state])
+        if self.MODES[state] is not None:
+            self.ring.set_mode(self.MODES[state])
 
     def greet(self):
         f = random.choice([g for g in self.greetings if g != self.last_greeting] or self.greetings)
         self.last_greeting = f
         self.player.enqueue(f)
         self.set_state("greet")
+        if self.args.live:
+            # xAI's session is opened while the greeting plays; the microphone is opened when it is over
+            self.start_call(wait_mic=True)
+
+    def start_call(self, wait_mic):
+        import live
+        self.call = live.Call(ring=self.ring if self.args.leds == "knob" else None, wait_mic=wait_mic,
+                              greet="").start()
 
     def interrupt(self):
+        if self.call:  # hang up: the microphone loop sees the conversation end and goes back to idle
+            self.call.stop("interrupted")
+            self.log("[STOP] hanging up")
+            return
         if self.job:
             self.job.cancel.set()
         if self.announce:
@@ -561,6 +576,10 @@ class Assistant:
                         followup_at = None
                         self.interrupt()
                         mute_until = now + 1.0
+                    elif a.live:
+                        self.log("[BTN] press — a live conversation without the wake word")
+                        self.start_call(wait_mic=False)
+                        self.set_state("live")
                     else:
                         self.log("[BTN] press — listening without the wake word")
                         start_listen(a.listen_timeout)
@@ -618,7 +637,17 @@ class Assistant:
 
                 elif self.state == "greet":
                     if not self.player.busy():
-                        start_listen(a.listen_timeout)
+                        if self.call:
+                            self.call.open_mic()
+                            self.set_state("live")
+                        else:
+                            start_listen(a.listen_timeout)
+
+                elif self.state == "live":
+                    if not self.call.alive():
+                        failed, self.call = self.call.error, None
+                        self.set_state("error" if failed else "idle")
+                        mute_until = now + a.mute_after  # don't wake up on the tail of our own voice
 
                 elif self.state == "listen":
                     p = vad.predict(frame)
@@ -677,6 +706,9 @@ class Assistant:
             mic.close()
 
     def close(self):
+        if self.call:
+            self.call.stop("the assistant is stopping")
+            self.call.thread.join(timeout=3)
         self.loop.stop()
         self.player.stop()
         self.button.close()
@@ -705,9 +737,11 @@ def start_api(bot):
 
 
 def main():
+    import xai_auth  # only for its reader of .env
     linux = sys.platform.startswith("linux")
     p = argparse.ArgumentParser(description="Smart speaker voice assistant")
-    p.add_argument("--model", default="hey_peedor")
+    p.add_argument("--model", default=xai_auth.env("RASPIDR_WAKE_MODEL", "hey_peedor"),
+                   help="the wake word model from models/ (default: RASPIDR_WAKE_MODEL in the environment or .env)")
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--patience", type=int, default=2)
     p.add_argument("--gate-db", type=float, default=8.0,
@@ -737,6 +771,10 @@ def main():
     p.add_argument("--long-think", type=float, default=5.0, help="s without an answer before saying 'one sec' (sounds/wait)")
     p.add_argument("--xai-voice", default="leo", help="xAI voice to use when Groq TTS hits its rate limit")
     p.add_argument("--keep-pulseaudio", action="store_true")
+    p.add_argument("--live", action="store_true",
+                   default=xai_auth.env("RASPIDR_LIVE").lower() in ("1", "on", "yes", "true"),
+                   help="the wake word opens a live, full duplex conversation with xAI's voice model (src/live.py) "
+                        "instead of STT → Hermes → TTS (default: RASPIDR_LIVE in the environment or .env)")
     args = p.parse_args()
 
     if linux and not args.keep_pulseaudio:

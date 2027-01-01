@@ -34,6 +34,7 @@ HOP = 1280  # samples per feature frame (80 ms)
 LEAD = 12400  # samples from the start of the first mel window to the end of a feature frame
 CHUNK_S = 300  # features are computed on chunks of this length
 GAP_S = 0.4  # pause between utterances
+MIN_S = 4  # a chunk shorter than this is padded with silence: under 2 s there are fewer than the model's 16 frames
 
 
 def plain(text):
@@ -68,6 +69,15 @@ def chunks(paths, skip):
             parts, spans, n = [], [], 0
     if parts:
         yield np.concatenate(parts), spans
+
+
+def features(feats, pcm):
+    """openWakeWord features of a chunk, (N, 96) with N >= 16. The last chunk of a file can be a single short
+    utterance: it is padded with silence, which fires nothing."""
+    if len(pcm) < MIN_S * SR:
+        pcm = np.concatenate([pcm, np.zeros(MIN_S * SR - len(pcm), np.int16)])
+    pcm = pcm[:len(pcm) // HOP * HOP]  # embed_clips miscounts the frames of a clip that isn't a whole number of them
+    return feats.embed_clips(pcm[None], batch_size=128, ncpu=4)[0]
 
 
 def scores(model, feats):
@@ -110,10 +120,8 @@ def main():
         hits = {thr: [] for thr in thresholds}  # (score, text)
         seconds = count = 0
         for pcm, spans in chunks([path], skip):
-            pcm = pcm[:len(pcm) // HOP * HOP]  # embed_clips miscounts the frames of a clip that isn't a whole number of them
-            f = feats.embed_clips(pcm[None], batch_size=128, ncpu=4)[0]
-            s = scores(model, f)
-            seconds += len(pcm) / SR
+            s = scores(model, features(feats, pcm))
+            seconds += len(pcm) / SR  # the audio that was heard, without the padding
             count += len(spans)
             ends = np.array([b for _, b, _ in spans])
             for thr in thresholds:

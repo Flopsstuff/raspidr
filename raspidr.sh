@@ -67,7 +67,9 @@ install_deps() {
 }
 
 install_knob_unit() {
-  if [[ "$(knob_impl)" == rust ]]; then
+  local impl
+  impl="$(knob_impl)" || exit 1  # a bad RASPIDR_KNOB stops here instead of quietly installing the Python knob
+  if [[ "$impl" == rust ]]; then
     [[ -x "$DIR/bin/raspidr-knob" ]] || { echo "RASPIDR_KNOB=rust but there is no bin/raspidr-knob — deploy.sh builds and ships it" >&2; exit 1; }
     # under 1 MB, asleep until a pin, the socket or a timer wakes it; reads the pins through the kernel, so
     # pigpiod (≈5% of a core just sampling them) is not needed — stopped here, and started again by hand for

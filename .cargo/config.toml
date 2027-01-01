@@ -1,0 +1,7 @@
+# Cross-build for the Pi from the Mac: a static musl binary, linked with the LLD that ships with rustup —
+# no Docker, no sysroot, no C toolchain.  `rustup target add aarch64-unknown-linux-musl` once.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[alias]
+pi = "build --release --target aarch64-unknown-linux-musl"

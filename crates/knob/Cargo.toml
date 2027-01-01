@@ -1,0 +1,17 @@
+[package]
+name = "raspidr-knob"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "RaspiDR peripherals: encoder, LED ring, volume, battery — event-driven, no polling"
+
+[dependencies]
+libc = "0.2"
+# One thread, no worker pool: the loop sleeps in epoll until a pin, the socket or a timer wakes it.
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "process", "signal", "sync", "macros"] }
+
+# Hardware access is Linux-only; the decoders and the protocol are pure, so `cargo test` runs on the Mac.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpiocdev = { version = "0.8", features = ["async_tokio"] }
+i2cdev = "0.6"
+spidev = "0.7"

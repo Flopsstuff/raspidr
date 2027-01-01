@@ -211,20 +211,23 @@ class Duplex:
         return {key: (dbfs(np.concatenate(frames)) if frames else None) for key, frames in levels.items()}
 
     def _run(self):
-        # the loudspeaker first: starting a process takes a while here, and the microphone would pile up meanwhile
-        play = subprocess.Popen(["aplay", "-q", "-D", self.device, "-f", "S16_LE", "-r", str(self.out_rate), "-c", "1",
-                                 "-t", "raw", "--period-time=20000", f"--buffer-time={PLAY_BUFFER_MS * 1000}"],
-                                stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        try:
-            fcntl.fcntl(play.stdin, F_SETPIPE_SZ, 4096)  # one page: about two frames, not most of a second
-        except OSError:
-            pass
-        rec = subprocess.Popen(["arecord", "-q", "-D", self.mic_device, "-f", "S16_LE", "-r", str(RATE), "-c", "1",
-                                "-t", "raw", "--period-time=20000", "--buffer-time=200000"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+        play = rec = None
         silence = bytes(self.chunk)
         waiting = array.array("i", [0])
         try:
+            # the loudspeaker first: starting a process takes a while here, and the microphone would pile up meanwhile
+            play = subprocess.Popen(
+                ["aplay", "-q", "-D", self.device, "-f", "S16_LE", "-r", str(self.out_rate), "-c", "1",
+                 "-t", "raw", "--period-time=20000", f"--buffer-time={PLAY_BUFFER_MS * 1000}"],
+                stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            try:
+                fcntl.fcntl(play.stdin, F_SETPIPE_SZ, 4096)  # one page: about two frames, not most of a second
+            except OSError:
+                pass
+            rec = subprocess.Popen(
+                ["arecord", "-q", "-D", self.mic_device, "-f", "S16_LE", "-r", str(RATE), "-c", "1",
+                 "-t", "raw", "--period-time=20000", "--buffer-time=200000"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
             while not self.stop.is_set():
                 # fallen behind: what the microphone heard long ago is dropped, with nothing played for it
                 fcntl.ioctl(rec.stdout, termios.FIONREAD, waiting)
@@ -278,9 +281,10 @@ class Duplex:
             self.failed = e
             self.on_frame(None)
         finally:
-            for proc in (rec, play):
+            procs = [proc for proc in (rec, play) if proc is not None]  # one of them may not have started
+            for proc in procs:
                 proc.terminate()
-            for proc in (rec, play):
+            for proc in procs:
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:

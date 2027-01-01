@@ -315,15 +315,19 @@ def calibrate(args):
     duplex = Duplex(lambda pcm: None, device=args.device, aec=False, record=record, out_rate=args.out_rate,
                     mic_device=args.mic_device)
     duplex.start()
-    time.sleep(1.0)  # the loop has settled, the room is heard as it is
-    burst = (rng.standard_normal(int(RATE * 0.25)) * 6000).astype(np.int16)
-    gap = np.zeros(int(RATE * 0.35), np.int16)
-    log("[LIVE] calibration: 5 bursts of noise, 3 s")
-    duplex.feed(np.repeat(np.concatenate([np.concatenate([burst, gap]) for _ in range(5)]), duplex.up).tobytes())
-    while duplex.queued() > 0:
-        time.sleep(0.05)
-    time.sleep(1.0)
-    duplex.close()
+    try:
+        time.sleep(1.0)  # the loop has settled, the room is heard as it is
+        burst = (rng.standard_normal(int(RATE * 0.25)) * 6000).astype(np.int16)
+        gap = np.zeros(int(RATE * 0.35), np.int16)
+        log("[LIVE] calibration: 5 bursts of noise, 3 s")
+        duplex.feed(np.repeat(np.concatenate([np.concatenate([burst, gap]) for _ in range(5)]), duplex.up).tobytes())
+        # a loop that has failed (no microphone, no loudspeaker) plays nothing more: don't wait for it
+        while duplex.queued() > 0 and not duplex.failed and duplex.thread.is_alive():
+            time.sleep(0.05)
+        if not duplex.failed:
+            time.sleep(1.0)
+    finally:
+        duplex.close()
     if duplex.failed:
         log(f"[LIVE] calibration failed: {duplex.failed}")
         return 1

@@ -263,8 +263,9 @@ class Duplex:
                     played = np.frombuffer(out, dtype=np.int16).reshape(FRAME, self.up).mean(axis=1).astype(np.int16)
                 self.delay.append(played)
                 ref = self.delay.popleft()
-                clean = self.canceller.process(mic, ref) if self.canceller else mic
-                if self.canceller and self.learned < WARMUP:
+                canceller = self.canceller
+                clean = canceller.process(mic, ref) if canceller else mic
+                if canceller and self.learned < WARMUP:
                     if ref.any():
                         self.learned += FRAME / RATE
                         clean = np.zeros(FRAME, np.int16)  # not cancelled yet: xAI would hear the answer itself
@@ -289,13 +290,20 @@ class Duplex:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            self._release()
+
+    def _release(self):
+        """Frees the echo canceller. Only where the loop can no longer use it: at its end, or when it never ran."""
+        canceller, self.canceller = self.canceller, None
+        if canceller:
+            canceller.close()
 
     def close(self):
         self.stop.set()
         if self.thread.is_alive():
             self.thread.join(timeout=3)
-        if self.canceller:
-            self.canceller.close()
+        if not self.thread.is_alive():  # else a read is stuck: the loop frees the canceller itself when it returns
+            self._release()
 
 
 # ------------------------------------------------------------ calibration

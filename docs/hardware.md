@@ -51,7 +51,7 @@ dtoverlay=ov64a40,link-frequency=360000000,rotation=0
 | TPA3118 amplifier | analog, after the WM8960 | — | — |
 | UPS-Lite V1.3 (XiaoJ), CW2015 fuel gauge | I2C1 `0x62` + power-good | 2/3 (I2C), 4 | ✅ working |
 | NeoPixel ring, 7 × WS2812B, GRB | SPI MOSI | 10 | ✅ SPI enabled |
-| Rotary encoder with button | GPIO via `pigpiod` | A=27, B=22, BTN=23 | — |
+| Rotary encoder with button | GPIO via `pigpiod` (Python knob) or kernel edge events (Rust knob) | A=27, B=22, BTN=23 | — |
 | 1-Wire | `w1-gpio` | 4 | overlay removed 2026-09-27 (unused, see below) |
 
 ### Pinout (40-pin header)
@@ -187,6 +187,11 @@ UPS-Lite V1.3 board with a CW2015 fuel gauge.
   - Quick-start: `write_word_data(0x62, 0x0A, 0x30)` on initialization.
 - **GPIO4 = power-good**: `HIGH` means external power (micro-USB on the UPS) is connected, `LOW` means running on
   battery. Verified both ways, including back when `w1-gpio` was loaded on the same pin.
+  **The pin must have no pull at all.** The UPS drives it only weakly, and either of the Pi's internal pulls wins:
+  GPIO4 boots with a pull-up, which holds it high with the charger unplugged, and a pull-down holds it low with the
+  charger plugged in (both seen on 2027-01-01 with `pinctrl set 4 pu|pd|pn` and `pinctrl get 4`; only `pn` follows
+  the charger). The Rust knob requests the line with the bias disabled; `knob.py`, `hwtest.py` and `powerlog.py` set
+  no pull and rely on whatever is there — after a cold boot that is the pull-up.
 - The `w1-gpio` overlay (1-Wire, GPIO4 by default) was removed on 2026-09-27: with no sensors attached the kernel thread
   `w1_bus_master1` kept searching the bus at ~30% of one core and "found" phantom devices (`00-6c0000000000`,
   `00-ac0000000000`) on the power-good pin. The charger signal reads fine without it.
@@ -224,6 +229,14 @@ History: until 2025-09-30 there was a Waveshare UPS HAT (C) based on the INA219 
 - Working parameters: `neopixel.NeoPixel(board.D10, 7, brightness=0.2, auto_write=True, pixel_order=neopixel.GRB)`.
 - Earlier attempts used GPIO14, GPIO12 and `pigpio`/`rpi_ws281x`; we settled on SPI MOSI.
 - Turn it off when done: `pixels.fill((0, 0, 0)); pixels.deinit()`.
+- Under the library `rpi_ws281x` writes to `/dev/spidev0.0`: 2.4 MHz, each LED bit as three SPI bits (`110` / `100`),
+  G, R, B, MSB first. The Rust knob (`crates/knob/src/ws2812.rs`) makes the same stream itself; its transfer is kept
+  over 96 bytes, where the Pi's SPI driver switches to DMA and clocks it out without gaps.
+- **GPIO10 must be in ALT0 (SPI0 MOSI), and it doesn't stay there by itself.** The SPI driver sets it once at boot;
+  NeoPixel takes the pin as a plain GPIO and can leave it an output when its process dies — after that writes to
+  spidev still succeed and the ring stays dark. `pinctrl get 10` shows it (`a0` is right, `op` is not), `pinctrl set
+  10 a0` fixes it by hand. `rpi_ws281x` sets ALT0 on every start; the Rust knob checks it before every frame
+  (through `/dev/gpiomem`) and says so in the log when it had to fix it.
 
 ## Rotary encoder with button
 
@@ -237,6 +250,11 @@ History: until 2025-09-30 there was a Waveshare UPS HAT (C) based on the INA219 
 - The button watchdog is disabled by default (`watchdog_ms=0`).
 - RaspiDR: `src/knob.py` decodes with a quadrature table (±1 per edge, 4 edges = one detent) and polls the button
   every 20 ms (two low reads = pressed); see [architecture.md](architecture.md#encoder-knob-service).
+- The Rust knob takes the same pins from the kernel instead (`/dev/gpiochip0`, both edges, pull-ups; the user is in
+  the `gpio` group, no root): the process sleeps until an edge arrives, stamped with the monotonic clock. The contacts
+  bounce — about 10 edges per detent instead of 4 — but a bounce walks one edge forth and back in the same quadrature
+  table and cancels out, so A/B need no debounce (42 detents counted the same by both services side by side); the
+  button gets 10 ms from the kernel. `bin/raspidr-knob probe` prints steps and presses as they come.
 
 ## pigpiod
 
@@ -249,6 +267,8 @@ History: until 2025-09-30 there was a Waveshare UPS HAT (C) based on the INA219 
   - `-x 0x08C00010`: mask of the GPIOs pigpio is **allowed** to touch: 4, 22, 23, 27. This is a restriction
     for pigpio, not protection of the pin from the kernel (while `w1-gpio` was loaded, it held GPIO4 in the kernel too).
 - The `RotaryEncoder` and `UPS` classes crash if `pigpiod` isn't running.
+- Only the Python knob and `tools/hwtest.py` need it. With `RASPIDR_KNOB=rust`, `raspidr.sh` stops and disables it
+  (it costs ~5% of a core just sampling the pins); start it by hand for `hwtest.py`: `sudo systemctl start pigpiod`.
 
 ## Software from the old project
 

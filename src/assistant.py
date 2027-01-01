@@ -580,6 +580,7 @@ class Assistant:
                         self.log("[BTN] press — a live conversation without the wake word")
                         self.start_call(wait_mic=False)
                         self.set_state("live")
+                        button_listen_t = now
                     else:
                         self.log("[BTN] press — listening without the wake word")
                         start_listen(a.listen_timeout)
@@ -591,6 +592,12 @@ class Assistant:
                         # it was a double click (battery), not a request to listen
                         self.log("[BTN] double click — not listening")
                         self.set_state("idle")
+                        mute_until = now + 0.5
+                        continue
+                    if self.state == "live" and self.call and now - button_listen_t < 1.0:
+                        # the same for a call the first click opened: xAI's session isn't ready yet, nothing was sent
+                        self.log("[BTN] double click — no conversation")
+                        self.call.stop("a double click, not a call")
                         mute_until = now + 0.5
                         continue
 

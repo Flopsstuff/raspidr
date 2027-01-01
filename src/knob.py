@@ -101,6 +101,7 @@ class Volume:
         m = re.search(r"Front Left: Playback (\d+)", out)
         value = int(m.group(1)) if m else LEVELS[-1]
         self.level = min(range(len(LEVELS)), key=lambda i: abs(LEVELS[i] - value))
+        self.lock = threading.Lock()  # the encoder (main loop) and the socket (a server thread) both change it
 
     def _write(self, new):
         """Sets the mixer. The level is kept only when the mixer took it, so a failed change can be asked again."""
@@ -112,18 +113,28 @@ class Volume:
 
     def step(self, delta):
         """±1 level. Returns False at the end of the range, or when the mixer refused."""
-        new = self.level + delta
-        if not 0 <= new < len(LEVELS):
-            return False
-        return self._write(new)
+        with self.lock:
+            new = self.level + delta
+            if not 0 <= new < len(LEVELS):
+                return False
+            return self._write(new)
+
+    def move(self, steps):
+        """By some levels at once, clamped to the range. Returns False when that changed nothing."""
+        with self.lock:
+            new = max(0, min(len(LEVELS) - 1, self.level + steps))
+            if new == self.level:
+                return False
+            return self._write(new)
 
     def set(self, level):
         """To a level 0..len(LEVELS)-1, clamped. Returns False when that is where it already was, or when the mixer
         refused."""
-        new = max(0, min(len(LEVELS) - 1, level))
-        if new == self.level:
-            return False
-        return self._write(new)
+        with self.lock:
+            new = max(0, min(len(LEVELS) - 1, level))
+            if new == self.level:
+                return False
+            return self._write(new)
 
 
 class Gauge:
@@ -328,8 +339,7 @@ class Knob:
             self.ring.set_mode(arg)
         elif cmd == "volume" and re.fullmatch(r"[+-]?\d+", arg):
             # from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
-            wanted = self.volume.level + int(arg) if arg[0] in "+-" else int(arg) - 1
-            moved = self.volume.set(wanted)
+            moved = self.volume.move(int(arg)) if arg[0] in "+-" else self.volume.set(int(arg) - 1)
             level = self.volume.level
             self.ring.overlay(lambda t: volume_frame(level + 1, len(LEVELS), t, not moved))
             log(f"[KNOB] volume {level + 1}/{len(LEVELS)} (asked {arg})" + ("" if moved else " — no change"))

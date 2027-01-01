@@ -156,17 +156,22 @@ enable_memory_cgroup() {
   fi
 }
 
-stop_all() {
-  sudo systemctl stop "${UNITS[@]}" 2>/dev/null || true
-  # copies started by hand (nohup, with or without -u) would fight the units for the ring and the microphone;
-  # [k]nob / [a]ssistant — so the pattern doesn't match a command line that contains it (ssh, this shell)
-  local pat="python[0-9.]* (-u )?src/([k]nob|[a]ssistant)\.py"
-  pkill -f "$pat" || true
+kill_copies() {  # pattern of the Python copies to stop; a hand-started raspidr-knob goes too
+  # copies started by hand (nohup, with or without -u) would fight the units for the ring and the microphone.
+  # SIGTERM, then wait until they are gone: knob.py takes up to 4 s to let go of the Triki token and removes the
+  # socket last — a knob started before that would lose its socket file, and the assistant couldn't reconnect
+  pkill -f "$1" || true
   pkill -x raspidr-knob || true  # -x: the exact process name, so not this shell and not ssh
-  for _ in 1 2 3 4 5; do
-    pgrep -f "$pat" >/dev/null || break
+  for _ in 1 2 3 4 5 6 7 8; do
+    pgrep -f "$1" >/dev/null || pgrep -x raspidr-knob >/dev/null || break
     sleep 1
   done
+}
+
+stop_all() {
+  sudo systemctl stop "${UNITS[@]}" 2>/dev/null || true
+  # [k]nob / [a]ssistant — so the pattern doesn't match a command line that contains it (ssh, this shell)
+  kill_copies "python[0-9.]* (-u )?src/([k]nob|[a]ssistant)\.py"
 }
 
 installed() {
@@ -209,8 +214,7 @@ case "${1:-}" in
   knob)
     installed
     sudo systemctl stop raspidr-knob  # first: the Python knob dies with an error when pigpiod goes away under it
-    pkill -f "python[0-9.]* (-u )?src/[k]nob\.py" || true  # a copy started by hand would fight for the ring
-    pkill -x raspidr-knob || true
+    kill_copies "python[0-9.]* (-u )?src/[k]nob\.py"
     install_knob_unit
     sudo systemctl daemon-reload
     sudo systemctl start raspidr-knob

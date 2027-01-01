@@ -4,7 +4,7 @@ The speaker's camera for the live conversation's `look` tool (src/live.py).
 Taking one photo is slow on the Pi Zero 2 W: rpicam-still needs about seven seconds to start, and four for a shot even
 when it is already running (it reconfigures the sensor for every one). So for the length of a conversation rpicam-vid
 runs instead and writes two JPEG frames a second into RAM (/dev/shm, four files reused in turn): a "photo" is then the
-newest frame that is whole, at most half a second old, and costs nothing to take. That is about 16 % of one core and
+newest frame that is whole, at most FRESH (1.2 s) old, and costs nothing to take. That is about 8 % of one core and
 no writes to the SD card. It stops with the conversation.
 
 The sensor mode is 2312x1736, the whole field binned (Arducam OV64A40), scaled down to what a vision model needs.
@@ -77,8 +77,8 @@ class Camera:
         return None
 
     def shot(self):
-        """A photo as JPEG bytes: the newest frame, taken within the last second. Raises RuntimeError when the
-        camera gives none."""
+        """A photo as JPEG bytes: the newest frame, no older than FRESH. Raises RuntimeError when the camera gives
+        none."""
         self.start()
         deadline = time.monotonic() + START_WAIT
         while time.monotonic() < deadline:

@@ -154,11 +154,12 @@ class Duplex:
     played yet; `on_frame(pcm_bytes)` gets every 20 ms of the microphone with the echo taken out."""
 
     def __init__(self, on_frame, device="default", aec=True, delay_ms=0, tail_ms=256, mic_gain_db=0.0, duck_db=0.0,
-                 record=None, out_rate=RATE):
+                 record=None, out_rate=RATE, mic_device=None):
         if out_rate % RATE:
             raise ValueError(f"the loudspeaker's rate must be a multiple of {RATE} Hz, not {out_rate}")
         self.on_frame = on_frame
-        self.device = device
+        self.device = device  # the loudspeaker
+        self.mic_device = mic_device or device
         self.out_rate = out_rate  # of what feed() takes and aplay plays
         self.up = out_rate // RATE  # loudspeaker samples per microphone sample
         self.chunk = FRAME * self.up * 2  # bytes of the loudspeaker per 20 ms
@@ -218,7 +219,7 @@ class Duplex:
             fcntl.fcntl(play.stdin, F_SETPIPE_SZ, 4096)  # one page: about two frames, not most of a second
         except OSError:
             pass
-        rec = subprocess.Popen(["arecord", "-q", "-D", self.device, "-f", "S16_LE", "-r", str(RATE), "-c", "1",
+        rec = subprocess.Popen(["arecord", "-q", "-D", self.mic_device, "-f", "S16_LE", "-r", str(RATE), "-c", "1",
                                 "-t", "raw", "--period-time=20000", "--buffer-time=200000"],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
         silence = bytes(self.chunk)
@@ -299,7 +300,8 @@ def calibrate(args):
     """Plays noise bursts and finds the delay between what goes to aplay and what comes from arecord."""
     rng = np.random.default_rng(1)
     record = []
-    duplex = Duplex(lambda pcm: None, device=args.device, aec=False, record=record, out_rate=args.out_rate)
+    duplex = Duplex(lambda pcm: None, device=args.device, aec=False, record=record, out_rate=args.out_rate,
+                    mic_device=args.mic_device)
     duplex.start()
     time.sleep(1.0)  # the loop has settled, the room is heard as it is
     burst = (rng.standard_normal(int(RATE * 0.25)) * 6000).astype(np.int16)
@@ -404,7 +406,7 @@ class Conversation:
         delay = args.aec_delay if args.aec_delay is not None else max(0, load_state().get("delay_ms", 0) - 20)
         self.duplex = Duplex(self.on_frame, device=args.device, aec=args.aec == "on", delay_ms=delay,
                              tail_ms=args.aec_tail, mic_gain_db=args.mic_gain, duck_db=args.duck,
-                             record=[] if args.dump else None, out_rate=args.out_rate)
+                             record=[] if args.dump else None, out_rate=args.out_rate, mic_device=args.mic_device)
         self.aec_delay = delay
 
     def on_frame(self, pcm):  # the audio thread
@@ -802,6 +804,7 @@ def parser():
     parser = argparse.ArgumentParser(description="A live, full duplex conversation with xAI's voice model.")
     parser.add_argument("--calibrate", action="store_true", help="measure the loudspeaker → microphone delay")
     parser.add_argument("--device", default="default", help="ALSA device for both directions")
+    parser.add_argument("--mic-device", help="ALSA device of the microphone, when it isn't --device")
     parser.add_argument("--out-rate", type=int, choices=(16000, 32000, 48000), default=48000,
                         help="Hz of the answer, asked of xAI and played as it is: 48000 is the card's own rate")
     parser.add_argument("--voice", default=env("RASPIDR_LIVE_VOICE", "luna"),

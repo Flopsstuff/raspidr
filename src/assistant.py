@@ -228,7 +228,7 @@ class Assistant:
     def start_call(self, wait_mic):
         import live
         self.call = live.Call(ring=self.ring if self.args.leds == "knob" else None, wait_mic=wait_mic,
-                              greet="").start()
+                              greet="", mic_device=self.args.mic_device).start()
 
     def interrupt(self):
         if self.call:  # hang up: the microphone loop sees the conversation end and goes back to idle

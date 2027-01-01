@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# RaspiDR services on the Pi: the knob (src/knob.py) and the assistant (src/assistant.py) as systemd units.
+# RaspiDR services on the Pi: the knob and the assistant (src/assistant.py) as systemd units.
+# The knob is src/knob.py, or the Rust service bin/raspidr-knob (crates/knob) when .env says RASPIDR_KNOB=rust.
 # Runs on the Pi from the project directory (deploy.sh ships it with the code); uses sudo for systemctl.
 #   ./raspidr.sh install     Python dependencies into .venv + journal settings + PulseAudio off + memory cgroup
 #                            + install, enable and start both units
 #   ./raspidr.sh uninstall   stop, disable and remove the units, the journal settings and the PulseAudio mask
 #                            (.venv, settings and cgroup_enable=memory stay)
 #   ./raspidr.sh journal     only the journal settings: kept on disk, 1 month max, 64 MB max
+#   ./raspidr.sh knob        only the knob: rewrite its unit for RASPIDR_KNOB and restart it (the assistant keeps
+#                            running and reconnects by itself)
 #   ./raspidr.sh start | stop | restart | status
 #   ./raspidr.sh logs [-f]   journal of both units (-f — follow)
 set -euo pipefail
@@ -24,7 +27,18 @@ if [[ "$USER_ID" == 0 ]]; then
   exit 1
 fi
 
-write_unit() {  # name, description, script, extra [Unit] lines, extra [Service] lines
+knob_impl() {  # python (src/knob.py, needs pigpiod) | rust (bin/raspidr-knob) — RASPIDR_KNOB in .env
+  local impl=python
+  if [[ -f "$DIR/.env" ]]; then
+    impl="$(sed -n 's/^RASPIDR_KNOB=//p' "$DIR/.env" | tail -1 | tr -d "\"' ")"
+  fi
+  case "${impl:-python}" in
+    python | rust) echo "${impl:-python}" ;;
+    *) echo "RASPIDR_KNOB in .env must be python or rust, not '$impl'" >&2; exit 1 ;;
+  esac
+}
+
+write_unit() {  # name, description, command (relative to the project), extra [Unit] lines, extra [Service] lines
   sudo tee "$UNIT_DIR/$1.service" >/dev/null <<EOF
 [Unit]
 Description=$2
@@ -34,7 +48,7 @@ $4
 Type=simple
 User=$USER_NAME
 WorkingDirectory=$DIR
-ExecStart=$DIR/.venv/bin/python -u src/$3
+ExecStart=$DIR/$3
 Restart=always
 RestartSec=3
 TimeoutStopSec=10
@@ -52,15 +66,33 @@ install_deps() {
   echo "dependencies are up to date"
 }
 
+install_knob_unit() {
+  if [[ "$(knob_impl)" == rust ]]; then
+    [[ -x "$DIR/bin/raspidr-knob" ]] || { echo "RASPIDR_KNOB=rust but there is no bin/raspidr-knob — deploy.sh builds and ships it" >&2; exit 1; }
+    # under 1 MB, asleep until a pin, the socket or a timer wakes it; reads the pins through the kernel, so
+    # pigpiod (≈5% of a core just sampling them) is not needed — stopped here, and started again by hand for
+    # tools/hwtest.py: sudo systemctl start pigpiod
+    write_unit raspidr-knob "RaspiDR knob: encoder, LED ring, volume, battery" bin/raspidr-knob \
+      "After=wm8960-soundcard.service" "MemoryMax=32M"
+    sudo systemctl disable --now pigpiod >/dev/null 2>&1 || true
+    sudo systemctl reset-failed pigpiod >/dev/null 2>&1 || true  # it exits non-zero on SIGTERM
+    echo "knob: bin/raspidr-knob (Rust); pigpiod stopped and disabled"
+  else
+    # knob: ~15 MB, +~20 MB with bleak for the Triki token
+    write_unit raspidr-knob "RaspiDR knob: encoder, LED ring, volume, battery, Triki token" ".venv/bin/python -u src/knob.py" \
+      "After=pigpiod.service wm8960-soundcard.service bluetooth.service
+Wants=pigpiod.service" "MemoryMax=96M"
+    sudo systemctl enable pigpiod >/dev/null 2>&1 || true
+    echo "knob: src/knob.py (Python, with pigpiod)"
+  fi
+}
+
 install_units() {
   # MemoryMax: past it the kernel reclaims/kills inside the unit instead of dragging the whole Pi into swap
   # (works only with the memory cgroup on — see enable_memory_cgroup)
-  # knob: ~15 MB, +~20 MB with bleak for the Triki token
-  write_unit raspidr-knob "RaspiDR knob: encoder, LED ring, volume, battery, Triki token" knob.py \
-    "After=pigpiod.service wm8960-soundcard.service bluetooth.service
-Wants=pigpiod.service" "MemoryMax=96M"
+  install_knob_unit
   # XDG_RUNTIME_DIR: the assistant stops the user's PulseAudio (it grabs the sound card) via systemctl --user
-  write_unit raspidr-assistant "RaspiDR voice assistant" assistant.py \
+  write_unit raspidr-assistant "RaspiDR voice assistant" ".venv/bin/python -u src/assistant.py" \
     "After=network-online.target wm8960-soundcard.service raspidr-knob.service
 Wants=network-online.target raspidr-knob.service" \
     "Environment=XDG_RUNTIME_DIR=/run/user/$USER_ID
@@ -128,6 +160,7 @@ stop_all() {
   # [k]nob / [a]ssistant — so the pattern doesn't match a command line that contains it (ssh, this shell)
   local pat="python[0-9.]* (-u )?src/([k]nob|[a]ssistant)\.py"
   pkill -f "$pat" || true
+  pkill -x raspidr-knob || true  # -x: the exact process name, so not this shell and not ssh
   for _ in 1 2 3 4 5; do
     pgrep -f "$pat" >/dev/null || break
     sleep 1
@@ -141,7 +174,7 @@ installed() {
 status() {
   systemctl --no-pager --lines=0 status "${UNITS[@]}" || true
   echo
-  ps -eo rss=,args= | awk '/python -u src\/(knob|assistant)\.py/ && !/awk/ {printf "%4d MB  %s\n", $1 / 1024, $NF}'
+  ps -eo rss=,args= | awk '/python -u src\/(knob|assistant)\.py|bin\/raspidr-knob/ && !/awk/ {printf "%5.1f MB  %s\n", $1 / 1024, $NF}'
 }
 
 case "${1:-}" in
@@ -171,6 +204,16 @@ case "${1:-}" in
   journal)
     install_journal
     ;;
+  knob)
+    installed
+    sudo systemctl stop raspidr-knob  # first: the Python knob dies with an error when pigpiod goes away under it
+    pkill -f "python[0-9.]* (-u )?src/[k]nob\.py" || true  # a copy started by hand would fight for the ring
+    pkill -x raspidr-knob || true
+    install_knob_unit
+    sudo systemctl daemon-reload
+    sudo systemctl start raspidr-knob
+    status
+    ;;
   start)
     installed
     sudo systemctl start "${UNITS[@]}"
@@ -192,7 +235,7 @@ case "${1:-}" in
     journalctl --no-pager -n 40 -o short -u raspidr-knob -u raspidr-assistant "$@"
     ;;
   *)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

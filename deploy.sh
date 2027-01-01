@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Deploy RaspiDR to the Pi. Host and directory come from .env (PI_HOST, PI_DIR — see .env.example).
-#   ./deploy.sh             sync code, models and sounds
+#   ./deploy.sh             sync code, models and sounds; with RASPIDR_KNOB=rust in .env also build the Rust
+#                           knob for the Pi (needs rustup and the aarch64-unknown-linux-musl target) and ship it
 #   ./deploy.sh --install   + raspidr.sh install on the Pi: Python dependencies, systemd units (enable + start)
 #   ./deploy.sh --restart   + raspidr.sh restart: restart the knob and the assistant units
 #   ./deploy.sh --logs      only follow the journal of both units (no sync)
@@ -26,12 +27,18 @@ for arg in "$@"; do
 done
 
 if (( !logs || install || restart )); then
+  if [[ "${RASPIDR_KNOB:-python}" == rust ]]; then
+    # a static binary, so nothing to install on the Pi; raspidr.sh install points the knob unit at bin/raspidr-knob
+    cargo build --release --target aarch64-unknown-linux-musl -p raspidr-knob
+    mkdir -p bin
+    cp target/aarch64-unknown-linux-musl/release/raspidr-knob bin/raspidr-knob
+  fi
   # .env holds the API keys and the /say token; rsync -a carries its mode over to the Pi (and fixes an existing copy)
   [[ -f .env ]] && chmod 600 .env
   rsync -az --itemize-changes \
     --exclude .git --exclude .github --exclude .venv --exclude .venv-train --exclude __pycache__ --exclude .DS_Store \
     --exclude hey-peedor --exclude recordings --exclude training --exclude node_modules \
-    --exclude docs/.vitepress/cache --exclude docs/.vitepress/dist \
+    --exclude docs/.vitepress/cache --exclude docs/.vitepress/dist --exclude /target \
     ./ "$HOST:$DIR/"
 fi
 

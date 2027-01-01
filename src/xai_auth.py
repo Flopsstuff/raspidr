@@ -29,6 +29,8 @@ Settings (.env): RASPIDR_XAI_CLIENT_ID (needed for the subscription), and the op
 """
 import argparse
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -170,6 +172,20 @@ def load():
     return store if isinstance(store, dict) else {}
 
 
+@contextlib.contextmanager
+def locked():
+    """One process at a time over the store, so that what is read and what is then written belong together: the
+    assistant, live.py on its own and this command may all renew the sign-in."""
+    path = store_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # which lets the lock go
+
+
 def save(store):
     """Whole or not at all, for the owner only: a half-written file would lose a refresh token xAI gives once."""
     path = store_file()
@@ -246,16 +262,21 @@ def renew(store):
         "grant_type": "refresh_token", "client_id": client_id(), "refresh_token": sent})
     if code == 200 and has_tokens(answer):
         store = signed_in(answer, endpoint, store)
-        save(store)
+        with locked():
+            save(store)
         return store
-    now = load()
-    if now.get("access_token") and now.get("refresh_token") not in (None, sent):
-        return now  # another process renewed it meanwhile, and spent the refresh token we sent
     why = said(code, answer, text)
-    if away(code) or code == 429:
+    unreachable = away(code) or code == 429
+    ended = not unreachable and isinstance(answer, dict) and answer.get("error") == "invalid_grant"
+    with locked():  # the look at the store and the word that the sign-in has ended are one step
+        now = load()
+        if now.get("access_token") and now.get("refresh_token") not in (None, sent):
+            return now  # another process renewed it meanwhile, and spent the refresh token we sent
+        if ended:  # the store still holds the token xAI refused: nobody's newer tokens are written over
+            save({"ended": why, "ended_at": time.time(), "signed_in_at": store.get("signed_in_at")})
+    if unreachable:
         raise XaiError("unreachable", f"xAI did not renew the sign-in ({why})", status=code)
-    if isinstance(answer, dict) and answer.get("error") == "invalid_grant":
-        save({"ended": why, "ended_at": time.time(), "signed_in_at": store.get("signed_in_at")})
+    if ended:
         raise XaiError("refused", f"xAI has ended the sign-in ({why}): {LOGIN} again", status=code)
     raise XaiError("refused", f"xAI did not renew the sign-in ({why})", status=code)
 
@@ -308,7 +329,8 @@ def login(show=print):
                 raise XaiError("refused", "xAI signed in without a refresh token: the sign-in would not last, so it "
                                "is not kept", status=code)
             store = signed_in(tokens, found["token_endpoint"], {})
-            save(store)
+            with locked():
+                save(store)
             return store
         if error == "slow_down":
             wait += POLL

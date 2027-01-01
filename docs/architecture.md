@@ -96,7 +96,8 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   model doesn't hear itself and a person can talk over it.
 - **Tools** of the model: `end_conversation` (it hangs up after saying goodbye), `set_volume` (through the knob
   service, in percent or a step up/down), `look` (a camera frame described by a second, vision model —
-  `RASPIDR_VISION_MODEL`, always paid through `XAI_API_KEY`: the voice model drops images), and xAI's own web search.
+  `RASPIDR_VISION_MODEL`, always paid through `XAI_API_KEY`: the voice model drops images), and xAI's own web search
+  (on unless `.env` says `RASPIDR_LIVE_WEB_SEARCH=off`).
   Its instructions also carry the date and time, the battery charge and the volume.
 - **In the assistant** (state `live`): the greeting plays while the session opens (~1.2–1.8 s), and what the
   microphone heard meanwhile is sent once it is ready; the button hangs up; a minute of silence ends the call.

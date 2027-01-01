@@ -896,7 +896,9 @@ def parser():
     parser.add_argument("--duck", type=float, default=0.0, help="dB added to the microphone while the answer plays "
                         "(negative: echo the canceller left gets quieter, and so does the user)")
     parser.add_argument("--no-barge-in", action="store_true", help="talking over the answer does not cut it")
-    parser.add_argument("--no-web-search", dest="web_search", action="store_false", help="no web search for the model")
+    parser.add_argument("--web-search", action=argparse.BooleanOptionalAction,
+                        default=env("RASPIDR_LIVE_WEB_SEARCH", "on").strip().lower() not in ("0", "off", "no", "false"),
+                        help="web search for the model (default: RASPIDR_LIVE_WEB_SEARCH, on)")
     parser.add_argument("--ring", choices=("knob", "off"), default="knob", help="show the state on the ring")
     parser.add_argument("--camera", choices=("on", "off"), default="on", help="the `look` tool: the camera runs "
                         "for the length of the conversation")

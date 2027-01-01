@@ -254,7 +254,7 @@ clients are tasks that sleep in the same `epoll` until a pin, the socket or a ti
 
 | File | What it does |
 |---|---|
-| `main.rs` | `raspidr-knob` (the service), `--dry-run` (watch and answer the assistant, change nothing — safe next to a running knob on another `KNOB_SOCKET`), `probe` (print steps, presses and the charger: a hardware check) |
+| `main.rs` | `raspidr-knob` (the service), `--dry-run` (watch and answer the assistant, change nothing — safe next to a running `knob.py` on another `KNOB_SOCKET`; not next to the Rust service, which holds the same four GPIO lines in the kernel: stop it first), `probe` (print steps, presses and the charger: a hardware check) |
 | `knob.rs` | the service loop: volume, wake word toggle, battery, low battery and the poweroff — the port of `Knob` in `knob.py` |
 | `gpio.rs` | the four lines (27, 22, 23, 4) as kernel edge events: pull-ups, a 10 ms debounce on the button and 50 ms on the charger pin, none on A/B |
 | `inputs.rs` | pure decoders: quadrature table, button gestures from edge timestamps |

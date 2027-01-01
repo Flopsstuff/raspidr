@@ -85,6 +85,7 @@ PROMPT_CAMERA = (
     "look с вопросом, на который нужен ответ. Отвечай только по тому, что вернул look, и не выдумывай того, чего "
     "там нет. Без look ты ничего не видишь."
 )
+OVER = object()  # what unless_over() gives when the conversation ended first
 VISION_MODEL = "grok-4.20-non-reasoning"
 VISION_WAIT = 40.0  # s the vision model has for its answer
 VISION_PROMPT = (
@@ -447,24 +448,68 @@ class Conversation:
             self.why = why
             self.over.set()
 
+    def in_thread(self, fn, *args):
+        """fn(*args) in a daemon thread of its own, as an awaitable. Unlike the loop's executor, a call still waiting
+        for the network doesn't hold up the end of the conversation: its answer is simply dropped."""
+        future = self.loop.create_future()
+
+        def work():
+            try:
+                result, error = fn(*args), None
+            except BaseException as e:  # noqa: BLE001 - handed to whoever awaits
+                result, error = None, e
+
+            def done():
+                if not future.done():  # not cancelled meanwhile
+                    future.set_exception(error) if error else future.set_result(result)
+            try:
+                self.loop.call_soon_threadsafe(done)
+            except RuntimeError:  # the loop is closed: the conversation is over
+                pass
+        threading.Thread(target=work, daemon=True).start()
+        return future
+
+    async def unless_over(self, awaitable):
+        """What `awaitable` gives, or OVER when the conversation was ended first; it is cancelled then."""
+        task = asyncio.ensure_future(awaitable)
+        over = asyncio.ensure_future(self.over.wait())
+        try:
+            await asyncio.wait({task, over}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            over.cancel()
+        if task.done():
+            return task.result()
+        task.cancel()
+        return OVER
+
     async def run(self):
         import websockets
         args = self.args
         t0 = time.monotonic()
         if not self.wait_mic:
             self.open_mic()
-        secret = await self.loop.run_in_executor(None, xai_auth.client_secret, args.auth)
+        # every step of the startup gives way to a hang-up: on a slow network they take seconds
+        secret = await self.unless_over(self.in_thread(xai_auth.client_secret, args.auth))
+        if secret is OVER:
+            return log(f"[LIVE] conversation over before the session was opened: {self.why}")
         log(f"[LIVE] client secret by {secret['how']} in {(time.monotonic() - t0) * 1000:.0f} ms")
         t0 = time.monotonic()
-        async with websockets.connect(secret["url"], subprotocols=[f"xai-client-secret.{secret['token']}"],
-                                      max_size=1 << 23, ping_interval=None, open_timeout=CONNECT_WAIT,
-                                      close_timeout=1) as ws:
+        ws = await self.unless_over(websockets.connect(
+            secret["url"], subprotocols=[f"xai-client-secret.{secret['token']}"], max_size=1 << 23,
+            ping_interval=None, open_timeout=CONNECT_WAIT, close_timeout=1))
+        if ws is OVER:
+            return log(f"[LIVE] conversation over before the session was opened: {self.why}")
+        try:
             if self.ring and self.ring.volume is None:
                 await asyncio.sleep(0.3)  # the knob says the volume as soon as it is connected
             if self.camera:
                 self.camera.start()  # its first frame takes about three seconds: it is ready before anybody asks
             await ws.send(json.dumps(session_update(args, self.ring, bool(self.camera))))
-            await self.configured(ws)
+            if await self.unless_over(self.configured(ws)) is OVER:
+                return log(f"[LIVE] conversation over before the session was ready: {self.why}")
             log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
                 f"{args.out_rate} Hz, {args.silence} ms of silence ends a turn, echo canceller {args.aec}"
                 + (f" (delay {self.aec_delay} ms, tail {args.aec_tail} ms)" if args.aec == "on" else "")
@@ -487,6 +532,8 @@ class Conversation:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            await ws.close()
         log(f"[LIVE] conversation over: {self.why}")
 
     async def configured(self, ws):

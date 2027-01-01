@@ -30,7 +30,8 @@ Unix socket (controls.KNOB_SOCKET), newline-separated text:
                        volume <level> | +<steps> | -<steps>  (level 1..24; the ring shows the bar, no tick)
     knob → assistant:  wake on | wake off  (on connect and on every toggle), press, double, summon,
                        battery <percent>|unknown charger|battery  (on connect and whenever it changes),
-                       volume <level> <levels>  (on connect, on every turn and as the answer to `volume`)
+                       volume <level> <levels>  (on connect and on every turn)
+                       volume <level> <levels> asked  (the answer to `volume`, once it has been applied)
 """
 import json
 import os
@@ -343,7 +344,7 @@ class Knob:
             level = self.volume.level
             self.ring.overlay(lambda t: volume_frame(level + 1, len(LEVELS), t, not moved))
             log(f"[KNOB] volume {level + 1}/{len(LEVELS)} (asked {arg})" + ("" if moved else " — no change"))
-            self.server.send(self.volume_line())
+            self.server.send(self.volume_line() + " asked")
 
     def toggle(self):
         self.awake = not self.awake

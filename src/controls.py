@@ -26,7 +26,7 @@ class KnobLink:
         self.awake.set()
         self.battery = None  # (percent or None — the gauge doesn't answer, charging) from the knob; None — no word yet
         self.volume = None  # (level 1.., levels) from the knob; None — no word yet
-        self.volume_news = threading.Event()  # the knob has just said the volume
+        self.volume_news = threading.Event()  # the knob has answered a `volume` request
         self.mode = "off"
         self.sock = None
         self.lock = threading.Lock()
@@ -45,7 +45,8 @@ class KnobLink:
 
     def set_volume(self, arg, timeout=1.5):
         """Asks the knob for a volume: a level "1".."24", or steps "+2" / "-3". Returns (level, levels) as the knob
-        answered, or None when it did not (no knob, an old knob)."""
+        answered that request (`volume … asked`: a report of a turn of the encoder on its way doesn't count), or
+        None when it did not (no knob, an old knob)."""
         self.volume_news.clear()
         with self.lock:
             self._send(f"volume {arg}")
@@ -103,10 +104,11 @@ class KnobLink:
         elif line == "wake off":
             self.awake.clear()
         elif line.startswith("volume "):
-            parts = line.split()[1:3]
-            if len(parts) == 2 and all(part.isdigit() for part in parts):
+            parts = line.split()[1:]
+            if len(parts) >= 2 and all(part.isdigit() for part in parts[:2]):
                 self.volume = (int(parts[0]), int(parts[1]))
-                self.volume_news.set()
+                if parts[2:] == ["asked"]:
+                    self.volume_news.set()
         elif line.startswith("battery "):
             _, soc, power = (line.split() + ["", ""])[:3]
             self.battery = (int(soc) if soc.isdigit() else None, power == "charger")

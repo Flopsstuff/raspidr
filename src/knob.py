@@ -102,23 +102,28 @@ class Volume:
         value = int(m.group(1)) if m else LEVELS[-1]
         self.level = min(range(len(LEVELS)), key=lambda i: abs(LEVELS[i] - value))
 
+    def _write(self, new):
+        """Sets the mixer. The level is kept only when the mixer took it, so a failed change can be asked again."""
+        if subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])]).returncode:
+            log(f"[KNOB] amixer did not set the volume to {new + 1}/{len(LEVELS)}")
+            return False
+        self.level = new
+        return True
+
     def step(self, delta):
-        """±1 level. Returns False at the end of the range."""
+        """±1 level. Returns False at the end of the range, or when the mixer refused."""
         new = self.level + delta
         if not 0 <= new < len(LEVELS):
             return False
-        self.level = new
-        subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])])
-        return True
+        return self._write(new)
 
     def set(self, level):
-        """To a level 0..len(LEVELS)-1, clamped. Returns False when that is where it already was."""
+        """To a level 0..len(LEVELS)-1, clamped. Returns False when that is where it already was, or when the mixer
+        refused."""
         new = max(0, min(len(LEVELS) - 1, level))
         if new == self.level:
             return False
-        self.level = new
-        subprocess.run(["amixer", "-q", "-c", CARD, "sset", "Speaker", str(LEVELS[new])])
-        return True
+        return self._write(new)
 
 
 class Gauge:

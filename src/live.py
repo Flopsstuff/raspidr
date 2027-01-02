@@ -720,7 +720,8 @@ class Conversation:
                 output = {"error": "the microphone switch is not available right now"}
             else:
                 self.end_after_answer = True  # watch() ends it when the goodbye has been played
-                self.mute_after_answer = name == "mute_microphone"
+                # |=: an end_conversation in the same answer must not take the mute back; only new speech does
+                self.mute_after_answer |= name == "mute_microphone"
         elif name == "set_volume":
             output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")

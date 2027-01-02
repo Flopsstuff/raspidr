@@ -124,6 +124,7 @@ ABOUT = """\
 BATTERY = ("Журнал батареи — `{path}`, строка в минуту: время, заряд в процентах, напряжение, стоит ли на зарядке\n"
            "  (1 — да), загрузка процессора. Строка со `start` значит, что служба запустилась заново; файл с `.1` на\n"
            "  конце — его прежняя часть.")
+EARLY = "Поправка к этой задаче, пришедшая раньше, чем ты за неё взялась: {text}"
 NO_BATTERY = "Журнал батареи на этой колонке не ведётся."
 STEER = ("Поправка к задаче, которую ты сейчас выполнял и которую я прервала: {text}\n"
          "Продолжай ту же задачу с учётом поправки.")
@@ -425,12 +426,20 @@ class Agent:
 
     def steer(self, text):
         """A correction to the task under way: that one is interrupted and the agent goes on, in the same session,
-        with the correction. With nothing under way it is a task like any other. Returns the new Task."""
+        with the correction. A task that has not started yet (Grok's session is still opening) takes the
+        correction in and is returned itself. With no task at all it is a task like any other."""
+        text = str(text).strip()
         with self.lock:
             running = self.current
+            if not running and self.queue and not (self.closed or self.gone):
+                task = self.queue[-1]  # the one the voice model has just given
+                task.text += "\n\n" + EARLY.format(text=text)
+                task.label += f" (с поправкой: {text})"
+                self.log(f"[AGENT] task {task.n} takes a correction before it starts: {one_line(text, 200)}")
+                return task
             if not running:
                 return self.ask(text, "steer")
-            task = self.ask(STEER.format(text=str(text).strip()), "steer", first=True, label=str(text).strip())
+            task = self.ask(STEER.format(text=text), "steer", first=True, label=text)
             self._cancel()
             return task
 

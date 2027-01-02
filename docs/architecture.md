@@ -106,13 +106,16 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   way (it is interrupted and Grok goes on in the same session with the correction), `control_agent` asks what
   it is doing or stops it. One task runs at a time, the next ones wait. An answer that comes within 8 s goes
   back as the tool call's own; a later one is put into the conversation as a message of the agent's, once
-  nobody has spoken for 0.7 s, and the voice model says it aloud. While the agent works the call is not ended
+  nobody has spoken for 0.7 s, and the voice model says it aloud. To the user the two are one Iris: the voice model's
+  instructions make it speak of the agent's work in the first person («сейчас посмотрю», «нашла») and never
+  mention an agent. While the agent works the call is not ended
   for silence; a task is interrupted after 10 minutes, and at the hang-up. The agent's session goes with the
   conversation: its id is kept in the session's card, and a call that goes on with the conversation opens
   Grok into the same session (`session/resume`), so it remembers what it did. Grok is ready 1.5–4 s after the
   call starts and takes about 110 MB, most of it its own program's pages.
   Grok works in `~/raspidr-data` (`RASPIDR_AGENT_DIR`): the archive of the conversations, `sessions/`, is there
-  for it to read, and `agent/` is for what it makes itself. What it is and what it is for is written in
+  for it to read, so are the speaker's logs (`logs/`: the battery's `power.csv`), and `agent/` is for what it
+  makes itself. What it is and what it is for is written in
   `AGENTS.md` in that folder, the file Grok reads by itself at the start of every session: `agent.py` makes it
   from its `ABOUT` when it is missing, and it is the owner's to edit from then on. Grok reads it only in a
   folder it trusts, so `agent.py` has the folder trusted once (`grok --trust inspect`). A folder with many
@@ -168,7 +171,7 @@ It exists twice, with the same behavior and the same socket protocol; `RASPIDR_K
 | Triki token | yes | no |
 | thresholds | in the code | `RASPIDR_SHUTDOWN_VOLTS` (3.6), `RASPIDR_LOW_BATTERY` (15) in `.env` |
 | volume after a boot | the speaker's maximum (the sound card's boot script resets it) | the level it had: kept in `knob.json`, put back at start |
-| battery on record | `tools/powerlog.py log`, run by hand | every reading, one a minute, appended to `RASPIDR_POWER_LOG` (`~/.local/state/raspidr/power.csv`) |
+| battery on record | `tools/powerlog.py log`, run by hand | every reading, one a minute, appended to `RASPIDR_POWER_LOG` (`~/raspidr-data/logs/power.csv`) |
 
 The Rust knob is not a rewrite of the behavior: its ring is checked frame by frame against `leds.py`
 (`crates/knob/tests/golden`), and the table below holds for both.

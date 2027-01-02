@@ -96,23 +96,33 @@ PROMPT = (
     "этого ты не услышишь даже своего имени."
 )
 PROMPT_AGENT = (
-    " У тебя есть напарник — агент: он работает на самой колонке и умеет то, чего не умеешь ты: искать и читать в "
-    "интернете, считать, писать и запускать программы, работать с файлами, смотреть, что происходит на колонке. "
-    "Когда просят о чём-то таком или о деле, на которое нужно время, — скажи пару слов вроде «сейчас поручу» и "
-    "вызови call_agent с задачей. Агент не слышит разговора: опиши задачу полностью, со всем, что ему нужно знать. "
-    "Быстрый ответ придёт сразу как результат вызова. Если агент ещё работает — разговаривай дальше: его ответ "
-    "придёт позже отдельным сообщением в квадратных скобках, оно от агента, а не от собеседника; перескажи его "
-    "коротко, своими словами. Если собеседник уточняет или меняет задачу, пока агент работает, — вызови "
-    "steer_agent с поправкой. Если спрашивают, чем занят агент, или просят его остановить — вызови control_agent. "
-    "Говори только то, что агент действительно вернул, и не выдумывай за него."
+    " Ты умеешь не только говорить, но и делать. У тебя есть рабочая половина — та же Ирис, только без голоса: "
+    "она работает на самой колонке и может очень многое. Она помнит и находит, о чём вы говорили раньше, ведёт "
+    "файлы и заметки, видит, что происходит с колонкой, пользуется всем, что к ней подключено, и берётся за "
+    "любое дело, большое или малое, которое не сделать одним ответом. Её возможности растут, поэтому не решай за неё, что она "
+    "чего-то не умеет: всё, чего ты не можешь сама прямо в разговоре, отдавай ей — она сделает или скажет, что "
+    "не получается. Искать и читать в интернете ты умеешь сама, для этого она не нужна. Для собеседника вы одно "
+    "целое, поэтому говори о её работе от первого лица: «сейчас посмотрю», «минутку, ищу», «ещё считаю», «нашла». Никогда не говори "
+    "«передам агенту», «поручу», «агент ответил», «жду агента» и вообще не упоминай агента, напарника или "
+    "помощника: собеседнику незачем знать, как ты устроена внутри. Когда просят о таком деле или о деле, на "
+    "которое нужно время, — скажи пару слов вроде «сейчас посмотрю» и вызови call_agent с задачей. Рабочая "
+    "половина не слышит разговора: опиши задачу полностью, со всем, что нужно знать. Быстрый результат придёт "
+    "сразу как ответ вызова. Если работа ещё идёт — разговаривай дальше, а если спросят, скажи, что ещё "
+    "занимаешься этим. Результат придёт позже отдельным сообщением в квадратных скобках: это не слова "
+    "собеседника, а итог твоей же работы — расскажи его коротко, своими словами, как то, что выяснила сама. Если "
+    "собеседник уточняет или меняет задачу, пока работа идёт, — вызови steer_agent с поправкой. Если спрашивают, "
+    "как продвигается дело, или просят его бросить — вызови control_agent. Говори только то, что действительно "
+    "получилось, и ничего не выдумывай. Если собеседник сам говорит «агент» или «сабагент», он про эту твою "
+    "половину: делай, что просит, но отвечай всё так же от первого лица."
 )
 OVER = object()  # what unless_over() gives when the conversation ended first
 AGENT_WAIT = 8.0  # s a tool call waits for the agent's answer before it says "working" and the answer comes later
 AGENT_QUIET = 0.7  # s nobody has spoken for before a late answer of the agent's is told to the voice model
-AGENT_NEWS = ("[Сообщение от агента, а не от собеседника. Задача была: «{task}». Агент закончил, его ответ: "
-              "«{answer}». Перескажи это собеседнику коротко, своими словами.]")
-AGENT_FAILED = ("[Сообщение от агента, а не от собеседника. Задача была: «{task}». Агент с ней не справился: "
-                "{error}. Скажи об этом собеседнику коротко.]")
+AGENT_NEWS = ("[Это не слова собеседника, а результат твоей собственной работы. Ты занималась задачей: «{task}». "
+              "Вот что получилось: «{answer}». Расскажи это собеседнику коротко, своими словами и от первого "
+              "лица — как то, что выяснила сама.]")
+AGENT_FAILED = ("[Это не слова собеседника, а итог твоей собственной работы. Ты занималась задачей: «{task}». "
+                "Сделать её не получилось: {error}. Скажи об этом собеседнику коротко и от первого лица.]")
 
 END_TOOL = {
     "type": "function", "name": "end_conversation",
@@ -142,29 +152,34 @@ MUTE_TOOL = {
 }
 CALL_AGENT_TOOL = {
     "type": "function", "name": "call_agent",
-    "description": "Hands a task to your partner, the text agent that works on this speaker: it can search and read "
-                   "the web, compute, write and run programs, work with files. It does not hear the conversation, "
-                   "so put everything it needs into the task. Say a few words before calling it. A quick answer "
-                   "comes back as this call's result; when the result says `working`, go on talking: the answer "
-                   "will come later as a message from the agent. A task given while another runs waits for it.",
+    "description": "Does whatever you cannot do by talking: remembering and looking up earlier conversations, "
+                   "keeping files and notes, looking at the speaker's own state, using what is connected to it, "
+                   "any task that takes time. Your working half carries it out on this speaker, and its "
+                   "abilities grow: when you cannot do something yourself, give it the task instead of refusing. "
+                   "Searching the web is your own tool, so don't pass that on. It does not hear the "
+                   "conversation, so put everything it needs into the task. To the user it is you who does the "
+                   "work: say a few words like «сейчас посмотрю» before the call and never mention an agent. A "
+                   "quick result comes back as this call's result; when the result says `working`, go on "
+                   "talking: the result will come later as a message in square brackets. A task given while "
+                   "another is under way waits for it.",
     "parameters": {"type": "object", "properties": {
         "task": {"type": "string", "description": "the whole task, in full sentences, in the user's language"}},
         "required": ["task"]},
 }
 STEER_AGENT_TOOL = {
     "type": "function", "name": "steer_agent",
-    "description": "Corrects the task the agent is working on: what it is doing is interrupted and it goes on with "
-                   "the same task, taking the correction into account. Call it when the user refines or changes "
-                   "what they asked for while the agent is still at it. The result comes as with call_agent.",
+    "description": "Corrects the work under way: what is being done is interrupted and the same task goes on "
+                   "with the correction taken into account. Call it when the user refines or changes what they "
+                   "asked for while you are still at it. The result comes as with call_agent.",
     "parameters": {"type": "object", "properties": {
         "message": {"type": "string", "description": "the correction, in full sentences"}},
         "required": ["message"]},
 }
 CONTROL_AGENT_TOOL = {
     "type": "function", "name": "control_agent",
-    "description": "Asks about the agent or stops it. `status` tells what it is doing right now (the task, for "
-                   "how long, its latest step) and how its last task ended; `stop` interrupts the task under way "
-                   "and drops the ones that wait.",
+    "description": "Asks how the work is going or drops it. `status` tells what is being done right now (the "
+                   "task, for how long, the latest step) and how the last task ended; `stop` interrupts the task "
+                   "under way and drops the ones that wait.",
     "parameters": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["status", "stop"]}},
         "required": ["action"]},
@@ -1013,21 +1028,21 @@ class Conversation:
         AGENT_WAIT; else "working", and the answer is told to the voice model when it is there: tell_news()."""
         text = str(arguments.get("task" if name == "call_agent" else "message") or "").strip()
         if self.agent is None:
-            return {"error": "the agent is not available right now"}
+            return {"error": "this kind of work is not available right now"}
         if not text:
-            return {"error": "say what the agent is to do"}
+            return {"error": "say what is to be done"}
         task = self.agent.steer(text) if name == "steer_agent" else self.agent.ask(text)
         await self.in_thread(task.done.wait, AGENT_WAIT)
         if task.done.is_set():
             task.reported = True
             return task.report()
         task.late = True
-        return {"status": "working", "note": "the agent is still at it: go on talking, its answer will come as a "
-                                             "message from the agent"}
+        return {"status": "working", "note": "the work is still under way: go on talking, the result will come "
+                                             "as a message in square brackets"}
 
     def control_agent(self, arguments):
         if self.agent is None:
-            return {"error": "the agent is not available right now"}
+            return {"error": "this kind of work is not available right now"}
         if str(arguments.get("action") or "status").strip().lower() == "stop":
             return self.agent.stop()
         return self.agent.status()
@@ -1053,7 +1068,7 @@ class Conversation:
             task.reported = True
             if task.state == "done":
                 text = AGENT_NEWS.format(task=one_line(task.label, 300), answer=one_line(task.answer, 1500)
-                                         or "агент закончил, ничего не сказав")
+                                         or "работа сделана, сказать о ней нечего")
             else:
                 text = AGENT_FAILED.format(task=one_line(task.label, 300), error=one_line(task.why, 300))
             log(f"[LIVE] the agent's answer goes to xAI, {task.took():.0f} s after the task: "

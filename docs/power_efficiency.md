@@ -47,7 +47,7 @@ For every experiment record:
 - response latency and any dropped audio frames.
 
 With the Rust knob there is nothing to start: it appends every battery reading, one a minute, to
-`~/.local/state/raspidr/power.csv` (`RASPIDR_POWER_LOG`), and `src/tools/powerlog.py report -o` that file turns the
+`~/raspidr-data/logs/power.csv` (`RASPIDR_POWER_LOG`), and `src/tools/powerlog.py report` turns the
 stretches on battery into watts afterwards. `src/tools/powerlog.py log` does the same by hand and is suitable for long comparisons, but the CW2015 has no current sensor and its state-of-charge
 estimate has roughly 10–15% uncertainty. Small improvements require alternating, multi-hour A/B runs under similar battery,
 temperature and network conditions. An inline USB power meter or an INA219/INA226 would produce much better data.

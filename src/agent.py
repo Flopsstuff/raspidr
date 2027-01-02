@@ -98,17 +98,16 @@ ABOUT = """\
   `transcript.md` (разговор для чтения), `events.jsonl` (он же по событиям) и `session.json` (карточка);
   `current.json` рядом с месяцами — разговор, который идёт сейчас. Здесь ищи, о чём говорили раньше. Архив ведёт
   сама колонка: читай его, но не меняй и не удаляй.
-- `logs/` — журналы колонки. `power.csv` — журнал батареи, строка в минуту: время, заряд в процентах,
-  напряжение, стоит ли на зарядке (1 — да), загрузка процессора; строка со `start` значит, что служба
-  запустилась заново, а `power.csv.1` — его прежняя часть. Остальные файлы там — записи старых отладочных
-  запусков, новых строк в них не появляется.
+- `logs/` — журналы колонки: записи отладочных запусков, новых строк в них не появляется, и обычно журнал
+  батареи.
+- {battery}
 - `agent/` — твоя папка: всё, что создаёшь сама, клади сюда.
 - `AGENTS.md` — этот файл.
 
 Что колонка делает прямо сейчас, пишется не в файл, а в системный журнал. Читай его так:
 `journalctl -u raspidr-assistant --since "-10min" --no-pager -o cat` — разговоры, вызовы инструментов,
-ошибки; `-u raspidr-knob` — ручка, кольцо и батарея. Других журналов у колонки нет: не ищи их в домашней
-папке, в `~/.local/state` и в `~/raspidr/`.
+ошибки; `-u raspidr-knob` — ручка, кольцо и батарея. Других журналов у колонки нет: не ищи их в других
+местах.
 
 Что ещё есть на колонке:
 
@@ -122,6 +121,10 @@ ABOUT = """\
   больших пакетов.
 - Программу колонки в `~/raspidr/` не меняй, пока об этом прямо не попросили.
 """
+BATTERY = ("Журнал батареи — `{path}`, строка в минуту: время, заряд в процентах, напряжение, стоит ли на зарядке\n"
+           "  (1 — да), загрузка процессора. Строка со `start` значит, что служба запустилась заново; файл с `.1` на\n"
+           "  конце — его прежняя часть.")
+NO_BATTERY = "Журнал батареи на этой колонке не ведётся."
 STEER = ("Поправка к задаче, которую ты сейчас выполнял и которую я прервала: {text}\n"
          "Продолжай ту же задачу с учётом поправки.")
 
@@ -310,12 +313,12 @@ class Agent:
             own.mkdir(parents=True, exist_ok=True)
             about = self.folder / ABOUT_FILE
             if not about.exists():
-                sessions = pathlib.Path(env("RASPIDR_SESSIONS_DIR", "").strip() or f"{FOLDER}/sessions").expanduser()
-                try:
-                    where = f"{sessions.relative_to(self.folder)}/"
-                except ValueError:
-                    where = f"{sessions}/"
-                about.write_text(ABOUT.replace("{sessions}", where), encoding="utf-8")
+                sessions = env("RASPIDR_SESSIONS_DIR", "").strip() or f"{FOLDER}/sessions"
+                power = env("RASPIDR_POWER_LOG", "").strip() or f"{FOLDER}/logs/power.csv"  # as the knob reads it
+                battery = NO_BATTERY if power.lower() in ("off", "0", "no", "false") \
+                    else BATTERY.format(path=self._shown(power))
+                about.write_text(ABOUT.replace("{sessions}", self._shown(sessions) + "/")
+                                 .replace("{battery}", battery), encoding="utf-8")
                 self.log(f"[AGENT] wrote {about}: what the agent is and what it is for")
         except OSError as e:
             raise AgentError(f"the agent's folder {self.folder} cannot be prepared: {e}") from e
@@ -328,6 +331,16 @@ class Agent:
             self.log(f"[AGENT] Grok was not told to trust {self.folder}: {e!r}")
         self.log(f"[AGENT] Grok {'now trusts' if self._trusted() else 'does not trust'} {self.folder}"
                  f"{'' if self._trusted() else f': it will not read {ABOUT_FILE} there'}")
+
+    def _shown(self, path):
+        """A path as AGENTS.md names it: from the agent's folder when it is inside, else from the home folder."""
+        full = pathlib.Path(path).expanduser()
+        for base, prefix in ((self.folder, ""), (pathlib.Path.home(), "~/")):
+            try:
+                return prefix + str(full.relative_to(base))
+            except ValueError:
+                pass
+        return str(full)
 
     def _trusted(self):
         """Whether Grok trusts the agent's folder: only then does it read AGENTS.md there."""

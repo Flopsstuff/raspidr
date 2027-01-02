@@ -55,6 +55,7 @@ from xai_auth import env, store_file
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OPEN_WAIT = 30.0  # s Grok has for every step of opening its session
 TASK_LIMIT = 600.0  # s a task may take before it is interrupted
+CANCEL_WAIT = 10.0  # s Grok has to end a task it was told to interrupt, before it is stopped itself
 SANDBOXES = ("home", "folder", "off")
 FOLDER = "~/raspidr-data"
 ABOUT_FILE = "AGENTS.md"  # what Grok reads by itself in its folder
@@ -196,6 +197,7 @@ class Task:
         self.step_ids = {}  # tool call id → its place in steps
         self.why = ""  # why it failed, or how it stopped when not at the end of its turn
         self.done = threading.Event()
+        self.unanswered = None  # the timer that stops Grok when it does not end this task after an interruption
         self.reported = False  # live.py: its outcome went back as the answer of the tool call that started it
         self.late = False  # live.py: that tool call answered "working": the outcome goes to the conversation later
 
@@ -516,7 +518,25 @@ class Agent:
         return answer.get("result") or {}
 
     def _cancel(self):
+        """Tells Grok to interrupt the task under way (the lock is held). ACP has it answer the task's prompt as
+        cancelled; a Grok that does not is stopped after CANCEL_WAIT, or the task would hold the queue, and the
+        call, for good."""
         self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session}})
+        task = self.current
+        if task and not task.unanswered:
+            task.unanswered = threading.Timer(CANCEL_WAIT, self._unanswered, [task])
+            task.unanswered.daemon = True
+            task.unanswered.start()
+
+    def _unanswered(self, task):
+        with self.lock:
+            if self.current is not task or task.done.is_set():
+                return
+            proc = self.proc
+            task.why = (task.why + "; " if task.why else "") + "it did not stop when interrupted, so Grok was stopped"
+        self.log(f"[AGENT] Grok has not ended task {task.n} {CANCEL_WAIT:g} s after it was interrupted: stopping Grok")
+        if proc is not None and proc.poll() is None:
+            proc.kill()  # _left() fails the task and whatever waits behind it
 
     def _next(self):
         """Starts the first task that waits when nothing runs (the lock is held)."""
@@ -545,15 +565,16 @@ class Agent:
 
     def _answered(self, task, answer, timer=None):
         """The task's prompt is over: its outcome, then the next task."""
-        if timer:
-            timer.cancel()
+        for timer in (timer, task.unanswered):
+            if timer:
+                timer.cancel()
         with self.lock:
             if task.done.is_set():
                 return
             task.ended = time.monotonic()
             if "error" in answer:
                 task.state = "failed"
-                task.why = one_line((answer["error"] or {}).get("message") or answer["error"], 300)
+                task.why = task.why or one_line((answer["error"] or {}).get("message") or answer["error"], 300)
             else:
                 reason = (answer.get("result") or {}).get("stopReason") or "end_turn"
                 if reason == "cancelled" and not task.why:

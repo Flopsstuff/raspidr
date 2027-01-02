@@ -77,6 +77,7 @@ F_SETPIPE_SZ = 1031  # fcntl: the size of a pipe (Linux)
 CONNECT_WAIT = 10.0  # s xAI has to open the session's socket
 SETUP_WAIT = 5.0  # s xAI has to take the session's settings
 RECONNECT_TRIES = 3  # attempts to open the session again when the socket dropped in the middle of a call
+STABLE_S = 10.0  # s a socket has to last for the next drop to get a new set of attempts
 KEPT_FRAMES = 150  # microphone frames (3 s) kept for xAI while there is no connection: older ones are stale
 METER = 5.0  # s between two lines about the levels
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "raspidr" / "live.json"
@@ -429,6 +430,8 @@ class Conversation:
         self.ws = None
         self.lost = asyncio.Event()  # the socket ended and the conversation did not
         self.linked = asyncio.Event()  # a socket is open and xAI has taken the settings: what must reach it waits
+        self.linked_at = 0.0  # when the socket in use was opened
+        self.attempts = 0  # to open the session again, since a socket last held for STABLE_S
         self.lost_why = ""
         # An answer goes on record when it has been played or was talked over, not when its text has come: xAI
         # sends an answer many times faster than it sounds, so a cut answer has usually come in full already.
@@ -578,6 +581,7 @@ class Conversation:
                 words = (f"; the session goes on, {self.replayed} items of its history replayed" if resumed else
                          "; a new session" + (": xAI has forgotten the earlier one" if self.record.forgotten else ""))
         self.ws = ws
+        self.linked_at = time.monotonic()
         self.linked.set()
         log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
             f"{args.out_rate} Hz, {args.silence} ms of silence ends a turn, echo canceller {args.aec}"
@@ -596,9 +600,14 @@ class Conversation:
         log(f"[LIVE] {why}: opening the session again")
         self.settle()  # the answer that was coming ends where the socket did; what came of it is still played
         self.user_talking, self.stopped_at, self.calls = False, None, {}
-        for attempt in range(RECONNECT_TRIES):
+        if time.monotonic() - self.linked_at >= STABLE_S:
+            self.attempts = 0
+        # A socket that opens and drops at once counts against the same attempts: otherwise a connection that
+        # keeps doing so would hold the call open for ever, each round putting the silence limit off again.
+        while self.attempts < RECONNECT_TRIES:
+            self.attempts += 1
             self.active_at = time.monotonic()  # the silence limit does not run while there is no connection
-            if attempt and await self.unless_over(asyncio.sleep(attempt)) is OVER:
+            if self.attempts > 1 and await self.unless_over(asyncio.sleep(self.attempts - 1)) is OVER:
                 return None
             try:
                 ws = await self.connect()
@@ -618,7 +627,7 @@ class Conversation:
                 log("[LIVE] xAI came back without the conversation's history: a new session from here")
             self.active_at = time.monotonic()
             return ws
-        return self.end(f"{why}; {RECONNECT_TRIES} attempts to open the session again failed", "dropped")
+        return self.end(f"{why}; {RECONNECT_TRIES} attempts gave no session that lasts", "dropped")
 
     async def run(self):
         args = self.args

@@ -1023,7 +1023,9 @@ class Conversation:
             session, _ = await self.in_thread(agent.open, resume)
         except Exception as e:  # noqa: BLE001 - the conversation goes on without the agent
             log(f"[LIVE] no agent for this conversation: {e}")
-            return threading.Thread(target=agent.close, daemon=True).start()  # a task that waits for it fails
+            # a task that waits for it fails, and one whose tool call has answered "working" is told so: agent_news()
+            return threading.Thread(target=agent.close, kwargs={"why": f"the work could not be started: {e}"},
+                                    daemon=True).start()
         if self.record:
             self.record.set_agent(session)
 

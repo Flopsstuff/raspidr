@@ -385,16 +385,20 @@ class Agent:
                  + ("" if self.approve else ", nothing that asks for approval is allowed"))
         return session, resumed
 
-    def close(self):
-        """Stops Grok for good: the running task is interrupted, the session stays on disk."""
+    def close(self, why=None):
+        """Stops Grok for good: the running task is interrupted, the session stays on disk. With `why` — the
+        agent is given up in the middle of a call — the tasks that were waiting fail for that reason and are
+        reported through on_done like any task that is over; at the end of a call nobody is left to tell."""
         with self.lock:
             self.closed = True
             proc, running = self.proc, self.current
             waiting = list(self.queue)
             self.queue.clear()
         for task in waiting:  # nothing waits for a task that will never start
-            task.state, task.why, task.ended = "failed", "the agent is closed", time.monotonic()
+            task.state, task.why, task.ended = "failed", why or "the agent is closed", time.monotonic()
             task.done.set()
+            if why and self.on_done:
+                self.on_done(task)
         if proc is None or proc.poll() is not None:
             return
         if running and self.session:

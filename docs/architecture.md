@@ -260,6 +260,60 @@ so the assistant saves it where it can:
 Measured with people in the room: assistant 53% → 34% of a core, whole system 17% → 12% of 4 cores; in silence the models
 don't run. Also running: `arecord` ~8% (48 → 16 kHz resampling in ALSA), `pigpiod` ~4.5%, `knob.py` ~2%.
 
+### The wake word as a service (`RASPIDR_WAKE=rust`)
+
+With `RASPIDR_WAKE=rust` in `.env` the assistant does not compute the wake word. A separate process,
+`bin/raspidr-wake` (`crates/wake`, unit `raspidr-wake`), owns the microphone while the assistant waits: the same gate
+on quiet, the same openWakeWord features and the same `models/<name>.npz`, decision for decision. The assistant is
+its client on a unix socket and never imports `openwakeword`.
+
+```text
+arecord 16 kHz ─► gate on quiet ─► melspectrogram ─► embedding (a stream) ─► our MLP ─► score ≥ 0.5 twice in a row
+                                   └──── openWakeWord's own ONNX files, run by tract ────┘            │
+                                                                       `wake 0.793` on the socket ◄───┘
+```
+
+- **The embedding model runs as a stream.** The Python detector calls it on the last 76 mel frames after every
+  80 ms of sound, though only 8 of them are new. The model is convolutional along time with no padding there and a
+  total stride of 8, so one run over a long sequence gives exactly the embeddings of the separate windows; only a
+  Reshape at each end of the graph pins it to one window. `features.rs` takes the two Reshapes out and
+  [tract](https://github.com/sonos/tract)'s pulse mode keeps the earlier activations and computes the new frames
+  only. The windows end 40 ms before the newest mel frame; fed the sound 40 ms later, the Python detector gives the
+  same scores within 0.0005.
+- **On the Pi**: about 8.5 ms of CPU per frame that passes the gate (the features 7.9 — melspectrogram 1.2 and
+  embedding 6.4 of it — the MLP 0.25, the gate 0.15) against 27 in the assistant. Run whole window by whole window
+  the embedding model alone takes 20 ms in TFLite, 35 in ONNX Runtime and 47 in tract — the stream is what makes it
+  cheaper, not the language.
+- **Memory**: 18 MB resident while it listens, of which 4.6 MB is its own data and the rest pages of the binary;
+  the assistant next to it is 42 MB instead of 180–195, and starts in 2 s instead of 13–17.
+  `import openwakeword` alone was 108 MB and 15 s: it pulls in scipy, sklearn and onnxruntime.
+- **A pause for the dialog.** While the assistant is not in IDLE (and while the wake word is switched off with the
+  long press) it holds a pause: the service closes `arecord` and drops the models — 0.6 MB of its own data is left.
+  Back in IDLE the models load in 0.6 s, and the stream needs 2 s of sound before the first score, which is also
+  what keeps the tail of the speaker's own voice from waking it. A client that goes away takes its pause with it,
+  so a crashed assistant does not leave the speaker deaf.
+- **The assistant's loop** is the same loop without a microphone: a tick every 80 ms, or at once when the service
+  says `wake`. It opens `arecord` itself only for a phrase of the STT pipeline (after the greeting without the live
+  mode, and for a reply to a `/say`). The Silero VAD for that phrase is loaded from openwakeword's `vad.py` without
+  importing the package, and in the live mode only when the first `/say` starts.
+
+Protocol — unix socket `WAKE_SOCKET` (default `/tmp/raspidr-wake.sock`), one text line per message:
+
+| Direction | Line | Meaning |
+|---|---|---|
+| service → client | `state listening` \| `paused` \| `waiting` | on connect and on every change; `waiting` — it wants to listen and cannot (no microphone, no models), and tries again every 5 s |
+| service → client | `wake <score>` | the phrase was said; then 2 s without another firing |
+| client → service | `pause` / `resume` | close the microphone and unload the models / listen again; paused while any client holds a pause |
+
+openWakeWord's two feature models are not in the repository: the service takes `melspectrogram.onnx` and
+`embedding_model.onnx` from the openwakeword package in `.venv`, where `raspidr.sh install` downloads them
+(`RASPIDR_WAKE_FEATURES` names another folder). Its own settings are `RASPIDR_WAKE_THRESHOLD`, `_PATIENCE`,
+`_GATE_DB` and `_MIC` — the assistant's `--threshold`, `--patience`, `--gate-db` and `--mic-device` do nothing for
+the wake word in this mode.
+
+By hand: `bin/raspidr-wake recording.wav` prints the scores over 0.1 and the firings for a 16 kHz WAV,
+`bin/raspidr-wake bench` the time of each stage per frame.
+
 ### Response pipeline
 
 ```
@@ -328,6 +382,23 @@ clients are tasks that sleep in the same `epoll` until a pin, the socket or a ti
 | `powerlog.rs` | the battery on record: a CSV row per reading, in the format of `tools/powerlog.py`, rotated at 2 MB |
 | `server.rs` | the unix socket, one reader and one writer task per client |
 | `volume.rs`, `sound.rs` | `amixer` and `aplay`, started only on a gesture |
+
+### The wake word service (`crates/wake/src/`)
+
+One process, one thread, as the knob: a frame of sound takes a few milliseconds and the socket waits that long.
+
+| File | What it does |
+|---|---|
+| `main.rs` | `raspidr-wake` (the service), `raspidr-wake FILE.wav` (the detector over a recording), `raspidr-wake bench` |
+| `service.rs` | the loop: `arecord` → the detector, the socket's clients and their pauses, a `[GATE]` line every 5 minutes |
+| `detector.rs` | a frame in, "the phrase was said" out: gate → features → MLP over the last 16 embeddings → the firing rule |
+| `gate.rs` | the gate on quiet — `QuietGate` of `wakeword.py` |
+| `features.rs` | openWakeWord's melspectrogram and embedding models in tract, the embedding one as a stream |
+| `mlp.rs`, `npz.rs` | our classifier and the reader of its `.npz` — `NpzModel` of `wakeword.py` |
+| `server.rs` | the unix socket, one reader and one writer task per client |
+| `config.rs` | settings from the environment and `.env` |
+| `cross/build.sh` | the build for the Pi: tract needs a C compiler for its ARM kernels, Xcode's clang is enough (see the script) |
+| `tests/golden/gen.py` | reference numbers from the Python detector and openWakeWord's own models for `cargo test` |
 | `config.rs`, `state.rs`, `log.rs` | `.env` settings, `~/.config/raspidr/knob.json`, log lines in the format of `knob.py` |
 
 ## Audio on the Pi
@@ -355,7 +426,9 @@ clients are tasks that sleep in the same `epoll` until a pin, the socket or a ti
 variable is explained there. It is gitignored and shipped to the Pi by `deploy.sh` (mode 600):
 `PI_HOST`, `PI_DIR` (deploy target), `HERMES_API_URL`, `HERMES_API_KEY`, `HERMES_MODEL`, `GROQ_API_KEY`,
 `XAI_API_KEY` (also used by the training scripts), `RASPIDR_API_TOKEN`, `RASPIDR_API_PORT` (the `/say` API),
-`TRIKI_NAME` (the Triki token), `RASPIDR_WAKE_MODEL` (the wake word model), `RASPIDR_LIVE` and its `RASPIDR_LIVE_VOICE`,
+`TRIKI_NAME` (the Triki token), `RASPIDR_WAKE_MODEL` (the wake word model), `RASPIDR_WAKE` (who computes the wake
+word: the assistant or the Rust service) and the service's `RASPIDR_WAKE_THRESHOLD`, `RASPIDR_WAKE_PATIENCE`,
+`RASPIDR_WAKE_GATE_DB`, `RASPIDR_WAKE_MIC`, `RASPIDR_WAKE_FEATURES`, `RASPIDR_LIVE` and its `RASPIDR_LIVE_VOICE`,
 `RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL` (live mode), `RASPIDR_AGENT` and its
 `RASPIDR_AGENT_BIN`, `RASPIDR_AGENT_DIR`, `RASPIDR_AGENT_MODEL`, `RASPIDR_AGENT_EFFORT`, `RASPIDR_AGENT_SANDBOX`,
 `RASPIDR_AGENT_APPROVE` (the text agent),
@@ -375,10 +448,12 @@ Main `src/assistant.py` flags: `--text "вопрос"` (question text, no microp
 .venv/bin/python src/assistant.py --no-wake          # Mac microphone via ffmpeg
 
 ./deploy.sh              # rsync to $PI_HOST:~/$PI_DIR (without .git, .venv*, training, hey-peedor, recordings);
-                         # with RASPIDR_KNOB=rust also builds the Rust knob and ships it as bin/raspidr-knob
+                         # with RASPIDR_KNOB=rust also builds the Rust knob and ships it as bin/raspidr-knob,
+                         # with RASPIDR_WAKE=rust the wake word service as bin/raspidr-wake
 
-cargo test               # the Rust knob's unit tests (Mac)
-cargo pi                 # its static arm64 binary: rustup target add aarch64-unknown-linux-musl, once
+cargo test               # the unit tests of the Rust knob and of the wake word service (Mac)
+cargo pi                 # the knob's static arm64 binary: rustup target add aarch64-unknown-linux-musl, once
+crates/wake/cross/build.sh   # the wake word service's: also needs Xcode's clang, for tract's ARM kernels
 ./deploy.sh --install    # + raspidr.sh install on the Pi
 ./deploy.sh --restart    # + raspidr.sh restart
 ./deploy.sh --logs       # follow the journal of both services
@@ -386,7 +461,8 @@ cargo pi                 # its static arm64 binary: rustup target add aarch64-un
 
 On the Pi both processes run as systemd units, `raspidr-knob` and `raspidr-assistant` (`User=` the deploying user,
 `Restart=always`, started at boot after `wm8960-soundcard` and, for the Python knob, `pigpiod`; with
-`RASPIDR_KNOB=rust` the knob unit runs `bin/raspidr-knob` and `install` stops and disables `pigpiod`). A third unit, `raspidr-wifi-guard` (root,
+`RASPIDR_KNOB=rust` the knob unit runs `bin/raspidr-knob` and `install` stops and disables `pigpiod`). With
+`RASPIDR_WAKE=rust` there is also `raspidr-wake`, started before the assistant. Another unit, `raspidr-wifi-guard` (root,
 runs once per boot), reloads the Wi-Fi driver or reboots when the chip's firmware failed to load and `wlan0` never
 appeared (see [hardware](hardware.md#gotchas-and-observations)). `raspidr.sh` in the project root manages them
 and is shipped with the code:
@@ -395,9 +471,10 @@ and is shipped with the code:
 ./raspidr.sh install     # .venv + requirements, write /etc/systemd/system/raspidr-*.service, enable and start
 ./raspidr.sh uninstall   # stop, disable, remove the units (.venv and ~/.config/raspidr stay)
 ./raspidr.sh start | stop | restart | status
-./raspidr.sh logs [-f]   # journalctl -u raspidr-knob -u raspidr-assistant
+./raspidr.sh logs [-f]   # journalctl -u raspidr-knob -u raspidr-wake -u raspidr-assistant
 ./raspidr.sh journal     # only the journal settings (also part of install)
 ./raspidr.sh knob        # only the knob: rewrite its unit for RASPIDR_KNOB and restart it, the assistant keeps running
+./raspidr.sh wake        # only the wake word: add or remove its unit for RASPIDR_WAKE and restart the assistant
 ```
 
 Memory limits: `MemoryMax=320M` for the assistant and `96M` for the knob (`32M` for the Rust one), so a runaway process is reclaimed or killed
@@ -438,8 +515,11 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 - UPS-Lite: the signal pogo pins can lose contact (it happened after disassembly: the gauge disappeared from I2C);
   on 2026-09-26 evening it answers again. If it disappears, reseat the board (hardware.md).
 - The wake word model sometimes triggers on «хэй пират», «хэй привет», «хэй, дорогой» ("hey pirate", "hey hi", "hey, dear"); see wakeword_training.md.
-- Memory: 164–204 MB; could be reduced by replacing Silero VAD (onnxruntime) with an energy-based detector, or by moving
-  the wake word + VAD into a native service.
+- Memory: 164–204 MB with the wake word in the assistant (`RASPIDR_WAKE=python`), 42 MB + 18 MB of the service with
+  `RASPIDR_WAKE=rust`. There the Silero VAD (onnxruntime, ~50 MB more) is loaded only when a phrase for STT is first
+  needed and stays; an energy-based detector would remove it.
+- The wake word service's windows are placed 40 ms off the Python detector's, so on the same sound the two do not
+  fire on exactly the same phrases: on 40 recordings of the phrase one was different (28 against 29).
 - The Rust knob has no Triki token: Bluetooth is meant to come back as a separate thing that is switched on by
   voice for a couple of minutes, not as a scan that runs all the time.
 - The Rust knob's charger animation, low battery indicator and poweroff are written but were not yet seen on the

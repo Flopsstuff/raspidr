@@ -245,6 +245,31 @@ Keeping the existing openWakeWord models limits the CPU improvement: about 25 of
 spent in the mel and embedding models, not the custom Python MLP. A native port with the same models is mainly a memory,
 integration and predictability improvement.
 
+**Result (2027-01-02, applied as `RASPIDR_WAKE=rust`, `crates/wake`).** The service is Rust with
+[tract](https://github.com/sonos/tract) as the engine, still with `arecord` for capture and with no PCM ring buffer:
+the assistant opens the microphone itself when it needs a phrase. Measured on the Pi, per call of each model:
+
+| | melspectrogram | embedding model | per 80 ms frame |
+|---|---|---|---|
+| TFLite from Python (the assistant) | 3.0 ms | 19.8 ms | 25.6 ms with the Python around it, 27 with the MLP |
+| ONNX Runtime from Python | 3.6 ms | 35.4 ms | — |
+| tract, a whole window of 76 mel frames | 1.2 ms | 47.5 ms | — |
+| tract, the embedding model as a stream | 1.2 ms | 6.4 ms | 8.5 ms with the gate and the MLP |
+
+The expectation above was wrong in a useful way: the same models got three times cheaper, because the embedding model
+does not have to be run over the whole window again every 80 ms. It is convolutional along time, so tract's pulse mode
+feeds it the 8 new mel frames and keeps the earlier activations — about 5.5 instead of 42 million multiply-adds a
+frame, with the same embeddings (the difference from openWakeWord's own features is in the fifth decimal). Run the ordinary
+way both tract and ONNX Runtime were slower than TFLite with XNNPACK on this model.
+
+Live, with the gate held open, the service takes 15% of a core (`src/wakeword.py`, which scores every frame with the
+stock features, takes 42–50%); with the gate shut 0.7%; waiting in a room with people in it 4–6%, the assistant
+beside it 0.3%. Memory: the service 18 MB resident (4.6 MB of its own data), the assistant 42 MB instead of 180–195
+— 108 MB of that was `import openwakeword`, which pulls in scipy, sklearn and onnxruntime. With the memory freed the
+text agent of the live mode was ready 8 s after the wake word in the one conversation measured, against 14–18 s before.
+
+Not measured yet: the battery. The gate decides how often the models run, so the saving is in rooms with sound.
+
 ### Train a smaller end-to-end wake-word model
 
 The largest long-term software opportunity is to replace the generic openWakeWord embedding frontend with a small int8

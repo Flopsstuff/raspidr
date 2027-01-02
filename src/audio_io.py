@@ -2,6 +2,7 @@
 Speaker audio: microphone in 80 ms frames and a queued player.
 
 Mic    — Linux: arecord (ALSA default → dsnoop), macOS: ffmpeg avfoundation. Always 16 kHz, mono, int16.
+LazyMic — the same, open only while it is wanted; a tick with no frame the rest of the time.
 Player — queue of WAVs (path or bytes), plays them one at a time: aplay -D default (Pi) / afplay (Mac).
 """
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import numpy as np
 
@@ -39,6 +41,33 @@ class Mic:
     def close(self):
         self.proc.terminate()
         self.proc.wait()
+
+
+class LazyMic:
+    """The microphone only while wanted() says so. The rest of the time frames() gives None every 80 ms — a tick for
+    a loop that is driven by frames; `wait(seconds)` is how it waits for the tick (a threading.Event's wait makes the
+    loop wake up early). For the assistant when the wake word service owns the microphone."""
+
+    def __init__(self, device, wanted, wait=time.sleep):
+        self.device, self.wanted, self.wait = device, wanted, wait
+        self.mic = self.source = None
+
+    def frames(self):
+        while True:
+            if self.wanted():
+                if self.mic is None:
+                    self.mic = Mic(self.device)
+                    self.source = self.mic.frames()
+                yield next(self.source)
+            else:
+                self.close()
+                self.wait(FRAME / RATE)
+                yield None
+
+    def close(self):
+        if self.mic is not None:
+            self.mic.close()
+            self.mic = self.source = None
 
 
 class Player:

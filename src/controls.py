@@ -3,6 +3,8 @@ Assistant controls: the "interrupt" button (event) and the wake word switch (awa
 
 KnobLink        — Pi: the knob service (src/knob.py) owns the encoder and the ring; this is its client over a unix
                   socket. Also stands in for leds.Ring (set_mode/log) — ring modes go to the knob.
+WakeLink        — Pi, RASPIDR_WAKE=rust: the wake word service (crates/wake) owns the microphone while the assistant
+                  waits; this is its client — it hears "the phrase was said" and asks for a pause during a dialog.
 InterruptButton — standalone: encoder button on GPIO23 via pigpiod / Enter on the Mac; the wake word is always on.
 """
 import os
@@ -13,6 +15,7 @@ import time
 
 BUTTON_GPIO = 23
 KNOB_SOCKET = os.environ.get("KNOB_SOCKET", "/tmp/raspidr-knob.sock")
+WAKE_SOCKET = os.environ.get("WAKE_SOCKET", "/tmp/raspidr-wake.sock")
 
 
 class KnobLink:
@@ -134,6 +137,105 @@ class KnobLink:
         elif line.startswith("battery "):
             _, soc, power = (line.split() + ["", ""])[:3]
             self.battery = (int(soc) if soc.isdigit() else None, power == "charger")
+
+    def close(self):
+        self.stopped.set()
+        with self.lock:
+            if self.sock:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+class WakeLink:
+    """Client of the wake word service (crates/wake, bin/raspidr-wake). The service tells when the wake phrase was
+    said (`wake <score>`); the assistant tells it to let go of the microphone and the models for the time of a dialog
+    (`pause` / `resume`). The protocol is in crates/wake/src/server.rs."""
+
+    RETRY_S = 2.0
+    FRESH_S = 1.0  # a firing older than this is not acted on: the loop was busy with something else
+
+    def __init__(self, path=WAKE_SOCKET, log=print):
+        self.path, self.log = path, log
+        self.fired = threading.Event()  # something to take(); also wakes the assistant's loop before its tick
+        self.heard = None  # (score, when) of the last firing not taken yet
+        self.paused = False  # what the assistant wants; sent again on every reconnect
+        self.sock = None
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def take(self):
+        """The score of a firing since the last call, None when there was none."""
+        with self.lock:
+            heard, self.heard = self.heard, None
+            self.fired.clear()
+        return heard[0] if heard and time.monotonic() - heard[1] <= self.FRESH_S else None
+
+    def pause(self, paused):
+        """True: a dialog is on — the service closes the microphone and unloads its models. False: listen again.
+        A firing not taken by then is forgotten either way (and `fired` must not stay set: the assistant's loop
+        waits on it for its tick)."""
+        with self.lock:
+            if paused == self.paused:
+                return
+            self.paused = paused
+            self.heard = None
+            self.fired.clear()
+            self._send("pause" if paused else "resume")
+
+    def _send(self, line):
+        """Under self.lock. No connection — dropped: the wanted state is sent on reconnect."""
+        if self.sock:
+            try:
+                self.sock.sendall((line + "\n").encode())
+            except OSError:
+                pass
+
+    def _run(self):
+        warned = False
+        while not self.stopped.is_set():
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(self.path)
+            except OSError:
+                s.close()
+                if not warned:
+                    self.log(f"[WAKE] service unavailable ({self.path}) — no wake word, waiting")
+                    warned = True
+                self.stopped.wait(self.RETRY_S)
+                continue
+            warned = False
+            with self.lock:
+                self.sock = s
+                if self.paused:  # the service may have restarted in the middle of a dialog
+                    self._send("pause")
+            self.log("[WAKE] service connected")
+            try:
+                for line in s.makefile(encoding="utf-8"):
+                    self._handle(line.strip())
+            except OSError:
+                pass
+            with self.lock:
+                self.sock = None
+            s.close()
+            if not self.stopped.is_set():
+                self.log("[WAKE] service link lost")
+
+    def _handle(self, line):
+        kind, _, rest = line.partition(" ")
+        if kind == "wake":
+            try:
+                score = float(rest)
+            except ValueError:
+                return
+            with self.lock:
+                if not self.paused:
+                    self.heard = (score, time.monotonic())
+                    self.fired.set()
+        elif line == "state waiting":
+            self.log("[WAKE] the service cannot listen (no microphone or no models) — see its log")
 
     def close(self):
         self.stopped.set()

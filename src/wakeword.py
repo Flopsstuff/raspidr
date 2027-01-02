@@ -31,11 +31,12 @@ import time
 import wave
 
 import numpy as np
-import openwakeword
-from openwakeword.model import Model
-from openwakeword.utils import AudioFeatures
 
 from leds import Ring
+
+# The openwakeword package is imported only by what uses it (fast_features, a stock model, main): importing it pulls
+# in scipy, sklearn and onnxruntime — 108 MB and 15 s on the Pi — and the assistant with RASPIDR_WAKE=rust needs
+# none of it.
 
 RATE = 16000
 FRAME = 1280  # 80 ms — openWakeWord step
@@ -66,6 +67,7 @@ def fast_features(framework):
     """openWakeWord features with a short raw-audio buffer. The stock one keeps 10 s and copies all of it into a
     Python list on every frame (~16 ms of the ~45 ms per frame on the Pi), while only the last frame + 480 samples
     are used. Needs frames of exactly FRAME samples."""
+    from openwakeword.utils import AudioFeatures
     feats = AudioFeatures(inference_framework=framework)
     feats.raw_data_buffer = collections.deque(maxlen=FRAME + 480)
     return feats
@@ -204,6 +206,7 @@ def resolve_model(name, framework):
     own = os.path.join(MODELS_DIR, name + ".npz")
     if os.path.exists(own):
         return own
+    import openwakeword
     models_dir = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
     for f in sorted(os.listdir(models_dir)):
         if f.startswith(name) and f.endswith("." + framework):
@@ -238,6 +241,8 @@ def main():
         neg, pos = (float(x) for x in args.test.split(","))
         phases = [("DON'T say the phrase", neg, (255, 0, 0)), ("say the phrase", pos, (0, 0, 255))]
 
+    from openwakeword.model import Model
+    from openwakeword.utils import AudioFeatures
     paths = [resolve_model(m, args.framework) for m in args.model]
     own = [NpzModel(p) for p in paths if p.endswith(".npz")]
     stock = [p for p in paths if not p.endswith(".npz")]

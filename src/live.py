@@ -611,8 +611,8 @@ class Conversation:
                 self.frames.put_nowait(None)  # the audio loop failed meanwhile: send_audio() ends the conversation
             log(f"[LIVE] the session is open again, {self.replayed} items of its history replayed"
                 + (f"; {len(stale) * FRAME / RATE:.1f} s of stale microphone dropped" if stale else ""))
-            if self.record:
-                self.record.reconnected(why, self.replayed)
+            if self.record and not self.record.reconnected(why, self.replayed):
+                log("[LIVE] xAI came back without the conversation's history: a new session from here")
             self.active_at = time.monotonic()
             return ws
         return self.end(f"{why}; {RECONNECT_TRIES} attempts to open the session again failed", "dropped")

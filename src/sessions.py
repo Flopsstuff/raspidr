@@ -388,11 +388,14 @@ class Call:
                     self.forgotten = True
                     s._finish(old, self.started)
                     s.log(f"[SESSIONS] xAI has forgotten {old['folder']}: a new session")
-                self.session = {"id": conversation_id, "folder": None, "started": self.started, "last": self.started,
-                                "kept": 0, "calls": [], "counts": {"user": 0, "assistant": 0, "tools": 0,
-                                                                  "photos": 0}}
+                self.session = self._new_session(conversation_id, self.started)
             self.session.update({k: v for k, v in (("model", model), ("voice", voice)) if v})
             return self.resumed
+
+    @staticmethod
+    def _new_session(conversation_id, started, **known):
+        return {"id": conversation_id, "folder": None, "started": started, "last": started, "kept": 0, "calls": [],
+                "counts": {"user": 0, "assistant": 0, "tools": 0, "photos": 0}, **known}
 
     # ------------------------------------------------------------ what was said and done
 
@@ -444,9 +447,28 @@ class Call:
                         **({} if of_s is None else {"of_s": round(float(of_s), 1)}))
 
     def reconnected(self, why, replayed=0):
-        """The connection dropped mid-call and was opened again into the same conversation."""
-        if self.card and not self.over:
-            self._event("reconnect", why=one_line(why), replayed=int(replayed or 0))
+        """The connection dropped mid-call and was opened again into the same conversation, of which xAI replayed
+        `replayed` items. True when the conversation goes on. False when xAI came back without the history it
+        had: the model remembers nothing now, so the session is closed and the call goes on in a new one."""
+        s = self.sessions
+        with s.lock:
+            if self.over or not self.session:
+                return True
+            replayed = int(replayed or 0)
+            if replayed or not self.session["kept"]:
+                if self.card:
+                    self._event("reconnect", why=one_line(why), replayed=replayed)
+                return True
+            old, now = self.session, s.clock()
+            self._event("reconnect", why=one_line(why), replayed=0, forgotten=True)
+            self.card.update(ended=now, why="dropped")
+            self._write("call_end", now, {"why": "dropped", "detail": "xAI came back without the history"},
+                        f"--- звонок окончен {s.local(now):%H:%M:%S}: {WHY['dropped']} ---\n")
+            s._finish(old, now)
+            s.log(f"[SESSIONS] xAI has forgotten {old['folder']} in the middle of a call: a new session from here")
+            self.session = self._new_session(old["id"], now, **{k: old[k] for k in ("model", "voice") if k in old})
+            self.card, self.started, self.resumed, self.replayed, self.forgotten = None, now, False, 0, True
+            return False
 
     def touch(self):
         """Something just happened in the conversation: the pause that ends the session counts from now."""
@@ -553,7 +575,8 @@ class Call:
             elif kind == "interrupted":
                 line = f"{clock}         (перебили{self._heard(fields)})\n"
             elif kind == "reconnect":
-                line = f"{clock}         (связь оборвалась и восстановлена)\n"
+                line = f"{clock}         (связь оборвалась и восстановлена" \
+                       + ("; xAI не помнит разговор)\n" if fields.get("forgotten") else ")\n")
             else:
                 line = f"{clock}         ({kind}: {compact(fields)})\n"
             if kind in ("user", "assistant"):

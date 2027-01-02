@@ -199,6 +199,8 @@ class Encoder:
         self.lock = threading.Lock()
         self.cbs = [self.pi.callback(pin, pigpio.EITHER_EDGE, self._edge) for pin in (ENC_A, ENC_B)]
         self.pi.set_mode(POWER_GPIO, pigpio.INPUT)
+        # no pull: the UPS drives the pin only weakly, and the Pi's boot-time pull-up would keep it high on battery
+        self.pi.set_pull_up_down(POWER_GPIO, pigpio.PUD_OFF)
         self.pi.set_glitch_filter(POWER_GPIO, 50000)  # the charger plug bounces
         self.power_flips = 0
         self.cbs.append(self.pi.callback(POWER_GPIO, pigpio.EITHER_EDGE, self._power))

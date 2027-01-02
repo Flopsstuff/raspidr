@@ -49,6 +49,8 @@ def log(path, every):
     from knob import Gauge  # CW2015 on I2C (no log lines: we call its single read directly)
 
     gauge = Gauge()
+    # no pull on power-good: the UPS drives it only weakly, and the Pi's boot-time pull-up keeps it high on battery
+    subprocess.run(["pinctrl", "set", str(POWER_GPIO), "pn"], capture_output=True)
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
         w = csv.writer(f)

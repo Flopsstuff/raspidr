@@ -3,6 +3,7 @@
 # The knob is src/knob.py, or the Rust service bin/raspidr-knob (crates/knob) when .env says RASPIDR_KNOB=rust.
 # Runs on the Pi from the project directory (deploy.sh ships it with the code); uses sudo for systemctl.
 #   ./raspidr.sh install     Python dependencies into .venv + journal settings + PulseAudio off + memory cgroup
+#                            + the sound card unit's exit code
 #                            + install, enable and start both units
 #   ./raspidr.sh uninstall   stop, disable and remove the units, the journal settings and the PulseAudio mask
 #                            (.venv, settings and cgroup_enable=memory stay)
@@ -19,6 +20,7 @@ UNITS=(raspidr-knob raspidr-assistant)  # start order: the knob owns the ring an
 GUARD_UNIT=raspidr-wifi-guard            # runs once at boot; start/stop/restart leave it alone
 UNIT_DIR=/etc/systemd/system
 JOURNAL_CONF=/etc/systemd/journald.conf.d/raspidr.conf
+SOUNDCARD_DROPIN=/etc/systemd/system/wm8960-soundcard.service.d
 CMDLINE=/boot/firmware/cmdline.txt
 PULSE_NOTE="$HOME/PULSEAUDIO_DISABLED.txt"
 
@@ -117,6 +119,18 @@ EOF
   echo "units installed and enabled: ${UNITS[*]} $GUARD_UNIT"
 }
 
+tolerate_soundcard_exit() {
+  # the WM8960 driver's own unit ends with `alsactl restore` for all cards; the HDMI card has no saved state, so
+  # it exits 99 after restoring ours and the unit shows as failed on every boot. Count that as the success it is.
+  # Takes effect at the next boot: no restart here — the script puts the speaker back to its maximum
+  systemctl cat wm8960-soundcard.service >/dev/null 2>&1 || return 0
+  sudo mkdir -p "$SOUNDCARD_DROPIN"
+  printf '%s\n' "[Service]" "SuccessExitStatus=99" | sudo tee "$SOUNDCARD_DROPIN/raspidr.conf" >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl reset-failed wm8960-soundcard.service >/dev/null 2>&1 || true
+  echo "wm8960-soundcard: exit 99 (no saved state for the HDMI card) counts as success"
+}
+
 install_journal() {
   # system-wide: Raspberry Pi OS keeps the journal in RAM only (Storage=volatile), so it's gone after a reboot
   # or a hang + power cycle; this drop-in sorts after the rpi one and wins
@@ -189,6 +203,7 @@ case "${1:-}" in
     stop_all  # first: pip next to a running assistant is too much for 416 MB
     install_deps
     install_journal
+    tolerate_soundcard_exit
     disable_pulseaudio
     enable_memory_cgroup
     install_units
@@ -203,6 +218,8 @@ case "${1:-}" in
       sudo rm -f "$JOURNAL_CONF"
       sudo systemctl restart systemd-journald
     fi
+    sudo rm -f "$SOUNDCARD_DROPIN/raspidr.conf"
+    sudo rmdir "$SOUNDCARD_DROPIN" 2>/dev/null || true
     systemctl --user unmask pulseaudio.socket pulseaudio.service >/dev/null 2>&1 || true
     rm -f "$PULSE_NOTE"
     echo "units, journal settings and the PulseAudio mask removed (.venv, ~/.config/raspidr, the journal itself"

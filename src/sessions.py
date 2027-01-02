@@ -307,9 +307,15 @@ class Sessions:
         return sorted(found, key=lambda s: (s[1], s[0]))
 
     def clean(self):
-        """Deletes the sessions past the age limit, then the oldest ones while the card is short of free space."""
-        if self.folder:
-            self._put(self._clean)
+        """Deletes the sessions past the age limit, then the oldest ones while the card is short of free space.
+        The session that can still go on is never deleted; one whose timeout has passed is closed first and is
+        then like any other: a speaker nobody calls would keep its last session for ever. Not during a call."""
+        if not self.folder:
+            return
+        with self.lock:
+            if self.current and not self.resumable():
+                return self._finish(self.current, self.clock())  # the cleaning follows it
+        self._put(self._clean)
 
     def _size(self, name):
         return sum(f.stat().st_size for f in (self.folder / name).rglob("*") if f.is_file() and not f.is_symlink())

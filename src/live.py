@@ -428,6 +428,7 @@ class Conversation:
         self.replayed = 0  # items of history xAI replayed at the last connection
         self.ws = None
         self.lost = asyncio.Event()  # the socket ended and the conversation did not
+        self.linked = asyncio.Event()  # a socket is open and xAI has taken the settings: what must reach it waits
         self.lost_why = ""
         # An answer goes on record when it has been played or was talked over, not when its text has come: xAI
         # sends an answer many times faster than it sounds, so a cut answer has usually come in full already.
@@ -495,6 +496,7 @@ class Conversation:
         """The socket ended. run() opens another into the same conversation when xAI keeps one."""
         if not self.over.is_set():
             self.lost_why = why
+            self.linked.clear()
             self.lost.set()
 
     def in_thread(self, fn, *args):
@@ -576,6 +578,7 @@ class Conversation:
                 words = (f"; the session goes on, {self.replayed} items of its history replayed" if resumed else
                          "; a new session" + (": xAI has forgotten the earlier one" if self.record.forgotten else ""))
         self.ws = ws
+        self.linked.set()
         log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
             f"{args.out_rate} Hz, {args.silence} ms of silence ends a turn, echo canceller {args.aec}"
             + (f" (delay {self.aec_delay} ms, tail {args.aec_tail} ms)" if args.aec == "on" else "")
@@ -918,15 +921,22 @@ class Conversation:
             output = {"error": f"no such tool: {name}"}
         if self.record:
             self.record.tool_result(name, output, call.get("call_id"), photo=kept.get("photo"))
-        ws = self.ws  # not the socket the call came by: that one may have dropped meanwhile
-        try:
-            await ws.send(json.dumps({"type": "conversation.item.create",
-                                      "item": {"type": "function_call_output", "call_id": call["call_id"],
-                                               "output": json.dumps(output)}}))
-            if not self.end_after_answer and not stale:  # after a goodbye nothing more is said
-                await ws.send(json.dumps({"type": "response.create"}))  # xAI answers new speech itself
-        except Exception as e:  # noqa: BLE001 - websockets' closing errors: listen() sees the socket end too
-            log(f"[LIVE] the answer of {name} did not reach xAI: {e!r}")
+        for _ in range(2):
+            # Not the socket the call came by: that one may have dropped, and while another is being opened the
+            # answer waits for it. xAI takes the answer to a call of before the drop: the conversation is the same.
+            await self.linked.wait()
+            ws = self.ws
+            try:
+                await ws.send(json.dumps({"type": "conversation.item.create",
+                                          "item": {"type": "function_call_output", "call_id": call["call_id"],
+                                                   "output": json.dumps(output)}}))
+                if not self.end_after_answer and not stale:  # after a goodbye nothing more is said
+                    await ws.send(json.dumps({"type": "response.create"}))  # xAI answers new speech itself
+                return
+            except Exception as e:  # noqa: BLE001 - websockets' closing errors
+                log(f"[LIVE] the answer of {name} did not reach xAI: {e!r}")
+                if ws is self.ws:
+                    self.drop(f"the socket ended: {e!r}")  # listen() may not have seen it yet
 
     def look(self, arguments, kept=None):
         """A frame of the camera and what the vision model answers about it. The frame goes to the session's folder;

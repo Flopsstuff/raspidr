@@ -109,7 +109,8 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   nobody has spoken for 0.7 s, and the voice model says it aloud. To the user the two are one Iris: the voice model's
   instructions make it speak of the agent's work in the first person («сейчас посмотрю», «нашла») and never
   mention an agent. While the agent works the call is not ended
-  for silence; a task is interrupted after 10 minutes, and at the hang-up. The agent's session goes with the
+  for silence; a task is interrupted after 10 minutes, and at the hang-up. A Grok that does not end a task within
+  10 s of being interrupted is stopped, so a hung task cannot hold the queue or the call. The agent's session goes with the
   conversation: its id is kept in the session's card, and a call that goes on with the conversation opens
   Grok into the same session (`session/resume`), so it remembers what it did. Grok is ready 1.5–4 s after the
   call starts and takes about 110 MB, most of it its own program's pages.
@@ -126,7 +127,12 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   and `/run` are its own, it sees no other process, has no sudo, no sound card and no GPIO; `~/.ssh`, the
   project's `.env` and the speaker's sign-in to xAI are hidden from it. `folder` leaves only the agent's folder
   writable, `off` takes the confinement away — the agent is then
-  the user, who has sudo without a password. `.venv/bin/python src/agent.py "…"` gives it a task by hand.
+  the user, who has sudo without a password. In every mode Grok's environment is the assistant's without the
+  speaker's settings and keys and without the owner's ssh agent. What the confinement is not: a defence against
+  an agent that rewrites what runs outside it later. The home folder holds the speaker's own code and `~/.bashrc`,
+  and `~/.grok` — Grok's program and the record of the folders it trusts — is writable in both confined modes; the
+  owner has judged that out of scope for a speaker with one owner. With `--sessions off` the agent is not used at
+  all: Grok keeps its sessions on disk, and that mode promises that nothing is kept. `.venv/bin/python src/agent.py "…"` gives it a task by hand.
   The camera is not part of the live mode for now: the `look` tool is gone, and `src/camera.py` waits for the
   agent to take it over.
 - **In the assistant** (state `live`): the greeting plays while the session opens (~1.2–1.8 s), and what the

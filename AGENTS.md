@@ -49,6 +49,9 @@ tests, and its ring is checked frame by frame against `src/leds.py`: after chang
 - Comments, docstrings, docs and runtime log messages are in English (older log messages are still Russian — new ones
   aren't). Russian data (system prompt, phrase lists, the wake phrase «хэй пидор») stays Russian.
 - Commit messages start with a gitmoji (`✨`, `🐛`, `♻️`, `📝`, …) followed by an English sentence.
+- Pull requests are merged with a squash, and only when the owner says so for that pull request. After the merge the
+  branch is deleted on GitHub and locally, and the working tree goes back to an up-to-date `main`
+  (`gh pr merge <n> --squash --delete-branch` does all three).
 - Voice recordings (`hey-peedor/`, `recordings/`) and datasets (`training/data/`) are never committed.
 
 ## Pi gotchas

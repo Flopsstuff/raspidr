@@ -18,6 +18,10 @@ Encoder button (Pi) / Enter (Mac): interrupts whatever is going on; when idle �
 On the Pi the ring and the encoder belong to the knob service (src/knob.py, --leds knob): ring modes go to it,
 a short press interrupts, a long press switches the wake word off — the microphone (arecord) is closed until it's back on.
 
+With --wake rust (RASPIDR_WAKE=rust in .env) the wake word is not computed here: the raspidr-wake service
+(crates/wake) owns the microphone while the assistant waits and says when the phrase was said. The assistant then
+opens the microphone itself only for a phrase of the STT pipeline, and never imports openwakeword.
+
 Other agents can make it speak: POST /say with a bearer token (src/api.py, RASPIDR_API_TOKEN in .env). The text is
 spoken once the speaker is free (ANNOUNCE state, "speak" on the ring), also while the wake word is off. Afterwards,
 like after an answer, it listens for a reply for --followup-timeout s; the spoken text goes into the dialog history.
@@ -43,13 +47,12 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import numpy as np
-from openwakeword.vad import VAD
 
 import api
 import hermes
 import voice
-from audio_io import FRAME, RATE, LoopPlayer, Mic, Player
-from controls import InterruptButton, KnobLink
+from audio_io import FRAME, RATE, LazyMic, LoopPlayer, Mic, Player
+from controls import InterruptButton, KnobLink, WakeLink
 from leds import Ring
 from wakeword import ROOT, Greeter, NpzModel, QuietGate, fast_features, free_sound_card, resolve_model
 
@@ -180,6 +183,39 @@ def tts_groq_once(text):
         return r.read()
 
 
+class Vad:
+    """openWakeWord's Silero VAD for the phrase of the STT pipeline, loaded when first needed. It is taken from the
+    package's vad.py without importing the package: `import openwakeword` pulls in scipy and sklearn — 108 MB and
+    15 s on the Pi — while the VAD itself only needs onnxruntime. The live mode needs it just to hear a reply to a
+    /say announcement, so there it is loaded when the first announcement starts."""
+
+    def __init__(self):
+        self.vad = None
+        self.lock = threading.Lock()
+
+    def load(self):
+        with self.lock:
+            if self.vad is None:
+                import importlib.util
+                package = importlib.util.find_spec("openwakeword")  # finds the package, doesn't import it
+                path = os.path.join(package.submodule_search_locations[0], "vad.py")
+                spec = importlib.util.spec_from_file_location("raspidr_silero_vad", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.vad = module.VAD()
+        return self.vad
+
+    def preload(self):
+        if self.vad is None:
+            threading.Thread(target=self.load, daemon=True).start()
+
+    def reset_states(self):
+        self.load().reset_states()
+
+    def predict(self, frame):
+        return self.load().predict(frame)
+
+
 class Assistant:
     # "live": a live conversation (src/live.py) draws the ring itself, through the same knob link
     MODES = {"idle": "off", "greet": "greet", "listen": "listen", "think": "think", "speak": "speak",
@@ -203,6 +239,8 @@ class Assistant:
         self.announcements = queue.Queue()  # /say requests waiting for the speaker to be free
         self.announce = None  # the one being spoken
         self.call = None  # --live: the conversation with xAI's voice model under way (live.Call)
+        self.wake = None  # --wake rust: the link to the wake word service (controls.WakeLink)
+        self.vad = Vad()
         self.sessions = None  # --live: the calls' sessions and their archive (src/sessions.py)
         if args.live:
             from sessions import Sessions
@@ -450,6 +488,7 @@ class Assistant:
             self.announce = self.announcements.get_nowait()
         except queue.Empty:
             return False
+        self.vad.preload()  # a reply is listened for afterwards: have the VAD ready by then
         self.set_state("announce")
         return True
 
@@ -499,13 +538,22 @@ class Assistant:
 
     def run(self):
         a = self.args
-        model = NpzModel(resolve_model(a.model, a.framework))
-        feats = fast_features(a.framework)
-        vad = VAD()
-        self.log(f"[RUN] model {model.name}, threshold {a.threshold}; "
+        if a.wake == "rust":
+            model = feats = None
+            self.wake = WakeLink(log=self.log)
+            what = "the wake word comes from the raspidr-wake service"
+        else:
+            model = NpzModel(resolve_model(a.model, a.framework))
+            feats = fast_features(a.framework)
+            what = f"model {model.name}, threshold {a.threshold}"
+        if not a.live:
+            self.vad.load()  # every dialog starts with a phrase for STT
+        self.log(f"[RUN] {what}; "
                  + ("Enter" if sys.platform == "darwin" else "the encoder button") + " — interrupt or start listening")
         while True:
             if not self.button.awake.is_set():
+                if self.wake:
+                    self.wake.pause(True)
                 self.log("[MUTE] wake word and microphone off")
                 while not self.button.awake.wait(0.2):
                     self.announce_muted()
@@ -513,18 +561,27 @@ class Assistant:
                 self.button.event.clear()  # presses while the microphone was off don't start listening now
                 self.button.double.clear()
                 self.button.summon.clear()
-            self.listen(model, feats, vad)
+            self.listen(model, feats, self.vad)
 
     def listen(self, model, feats, vad):
         """Microphone loop; returns when the wake word gets switched off (the microphone is closed).
-        The wake word models only run in IDLE and only while the QuietGate lets sound through."""
+        The wake word models only run in IDLE and only while the QuietGate lets sound through.
+
+        With the wake word service (self.wake) the loop is the same, but in IDLE there is no microphone here: the
+        frame is None, a tick of 80 ms, and the wake word is an event from the service. The microphone is opened for
+        a phrase of the STT pipeline — and a moment before it, so that its first word isn't cut."""
         a = self.args
-        mic = Mic(a.mic_device)
-        gate = QuietGate(margin_db=a.gate_db) if a.gate_db > 0 else None
+        followup_at = None  # when to start listening for a follow-up after the answer
+        if self.wake:
+            mic = LazyMic(a.mic_device, wait=self.wake.fired.wait, wanted=lambda: (
+                self.state == "listen" or followup_at is not None or (self.state == "greet" and not self.call)))
+            gate = None
+        else:
+            mic = Mic(a.mic_device)
+            gate = QuietGate(margin_db=a.gate_db) if a.gate_db > 0 else None
         fresh, streak, mute_until = 0, 0, 0.0  # fresh: frames fed since the features went stale
         button_listen_t = 0.0  # when a press started listening (a double click right after takes it back)
         gate_log_t = time.time()
-        followup_at = None  # when to start listening for a follow-up after the answer
         # LISTEN: rec — the whole phrase since the first speech (fallback STT), seg — the current piece (None in a
         # pause), carry — a too-short piece waiting to be glued to the next one, pieces — sent to STT
         # 0.64 s before speech starts: right after reset_states() the VAD notices speech late and would eat a first
@@ -623,6 +680,9 @@ class Assistant:
                     fresh = 0
                     if gate:
                         gate.close()
+                if self.wake:
+                    # the service lets go of the microphone and of its models for as long as the dialog lasts
+                    self.wake.pause(self.state != "idle" or followup_at is not None)
 
                 if self.state == "idle":
                     if followup_at is not None and now >= followup_at:
@@ -631,6 +691,16 @@ class Assistant:
                         start_listen(a.followup_timeout)
                         continue
                     if followup_at is None and self.start_announce():  # a /say request, the speaker is free
+                        continue
+                    if self.wake:
+                        score = self.wake.take()
+                        if now < mute_until:
+                            continue
+                        if a.no_wake:
+                            start_listen(a.listen_timeout)
+                        elif score is not None:
+                            self.log(f"[WAKE] score={score:.3f}")
+                            self.greet()
                         continue
                     fed = gate(frame) if gate else [frame]
                     for f in fed:
@@ -667,6 +737,8 @@ class Assistant:
                         mute_until = now + a.mute_after  # don't wake up on the tail of our own voice
 
                 elif self.state == "listen":
+                    if frame is None:  # the microphone is only being opened
+                        continue
                     p = vad.predict(frame)
                     voice_now = p >= 0.5
                     if not speech:
@@ -730,6 +802,8 @@ class Assistant:
             self.sessions.wait(3)  # the last lines of the archive reach the card
         self.loop.stop()
         self.player.stop()
+        if self.wake:
+            self.wake.close()  # the service listens again by itself when its client goes away
         self.button.close()
         if self.ring is not self.button:
             self.ring.close()
@@ -761,6 +835,11 @@ def main():
     p = argparse.ArgumentParser(description="Smart speaker voice assistant")
     p.add_argument("--model", default=xai_auth.env("RASPIDR_WAKE_MODEL").strip() or "hey_peedor",
                    help="the wake word model from models/ (default: RASPIDR_WAKE_MODEL in the environment or .env)")
+    p.add_argument("--wake", choices=("python", "rust"),
+                   default=xai_auth.env("RASPIDR_WAKE").strip().lower() or "python",
+                   help="who computes the wake word: python — this process, as ever; rust — the raspidr-wake service "
+                        "(crates/wake), which then owns the microphone while the assistant waits, and whose own "
+                        "settings are RASPIDR_WAKE_* in .env (default: RASPIDR_WAKE in the environment or .env)")
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--patience", type=int, default=2)
     p.add_argument("--gate-db", type=float, default=8.0,
@@ -799,6 +878,8 @@ def main():
                    help="--live: play the greeting also when the wake word goes on with the conversation of the last "
                         "half an hour (default: RASPIDR_SESSION_GREET, on); off — the microphone opens at once")
     args = p.parse_args()
+    if args.wake not in ("python", "rust"):  # argparse doesn't check a default against the choices
+        sys.exit(f"RASPIDR_WAKE must be python or rust, not '{args.wake}'")
 
     if linux and not args.keep_pulseaudio:
         free_sound_card()

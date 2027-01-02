@@ -159,6 +159,13 @@ def confinement(mode, folder, home=None):
     return cmd + ["--chdir", str(folder)]
 
 
+def giving_way():
+    """The command that makes Grok give way to the conversation's sound: the lowest CPU priority and the idle
+    disk class. Its start reads a 200 MB program from the card while the audio loop of the call is running."""
+    return ((["nice", "-n", "19"] if shutil.which("nice") else [])
+            + (["ionice", "-c", "3"] if shutil.which("ionice") else []))
+
+
 class Task:
     """What the agent was asked and what came of it. `done` is set when it is over, whatever the outcome."""
 
@@ -256,7 +263,7 @@ class Agent:
                 raise AgentError("the agent is closed")
             if not self.binary:
                 raise AgentError("Grok is not installed (https://x.ai/cli/install.sh)")
-            cmd = confinement(self.sandbox, self.folder) + [self.binary, "agent"]
+            cmd = giving_way() + confinement(self.sandbox, self.folder) + [self.binary, "agent"]
             self._prepare()
             cmd += ["--always-approve"] if self.approve else []
             cmd += ["--model", self.model] if self.model else []

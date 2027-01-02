@@ -27,7 +27,8 @@ kernel of Raspberry Pi OS has no Landlock and Grok's own sandbox refuses to star
     off     no confinement: Grok is the user, and on the speaker the user has sudo without a password
 
 In both confined modes what gives access to other things is hidden: ~/.ssh, ~/.gnupg, the project's .env (the API
-keys) and the speaker's sign-in to xAI. The network stays open: Grok needs it.
+keys) and the speaker's sign-in to xAI. In every mode Grok's environment is the assistant's without the speaker's
+settings and keys and without the owner's ssh agent. The network stays open: Grok needs it.
 
     python src/agent.py "Сколько будет 17 * 23?"       a task: its steps as they go by, then the answer
     python src/agent.py --resume <session id> "..."    in an earlier session
@@ -42,6 +43,7 @@ import collections
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -159,6 +161,16 @@ def confinement(mode, folder, home=None):
     return cmd + ["--chdir", str(folder)]
 
 
+# What of the assistant's own environment Grok is not to get: the speaker's settings and keys (a unit override or
+# a shell may export what .env otherwise holds) and the owner's ssh agent. Grok's own variables stay.
+NOT_FOR_GROK = re.compile(r"^(SSH_AUTH_SOCK$|RASPIDR_|XAI_|GROQ_|HERMES_)|(_KEY|_TOKEN|_SECRET|_PASSWORD)$")
+
+
+def environment():
+    """The environment Grok is started with."""
+    return {k: v for k, v in os.environ.items() if k.startswith("GROK_") or not NOT_FOR_GROK.search(k)}
+
+
 def giving_way():
     """The command that makes Grok give way to the conversation's sound: the lowest CPU priority and the idle
     disk class. Its start reads a 200 MB program from the card while the audio loop of the call is running."""
@@ -274,10 +286,9 @@ class Agent:
             cmd += ["--always-approve"] if self.approve else []
             cmd += ["--model", self.model] if self.model else []
             cmd += ["--reasoning-effort", self.effort] if self.effort else []
-            environ = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
             try:
                 proc = subprocess.Popen(cmd + ["stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, cwd=str(self.folder), env=environ)
+                                        stderr=subprocess.PIPE, cwd=str(self.folder), env=environment())
             except OSError as e:
                 raise AgentError(f"Grok did not start: {e}") from e
             with self.lock:

@@ -1,0 +1,17 @@
+[package]
+name = "raspidr-wake"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "RaspiDR wake word: the microphone, the gate on quiet, openWakeWord's features as a stream, our classifier"
+
+[dependencies]
+libc = "0.2"
+# The Fourier transform of the gate; tract brings the crate in anyway.
+rustfft = "6"
+# One thread, as in the knob: a frame of sound takes a few milliseconds, the socket waits that long.
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "process", "signal", "sync", "macros"] }
+# The inference engine.  tract-pulse turns the embedding model into a stream (features.rs).  For the Pi the crate
+# is built with cross/build.sh, not with `cargo pi`: tract-linalg needs a C compiler for its ARM kernels.
+tract-onnx = "0.23"
+tract-pulse = "0.23"

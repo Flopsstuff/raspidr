@@ -7,7 +7,8 @@ conversation id, so the model remembers the earlier calls (xAI's session resumpt
 
     <archive>/current.json                    the session that is open, to outlive a restart or a reboot
     <archive>/2027-01/2027-01-02_00-41-07/    one session, named by the local time its first call started
-        session.json                          its card: conversation id, calls, model, voice, counters
+        session.json                          its card: conversation id, calls, model, voice, counters, and
+                                              the id of the text agent's session (src/agent.py)
         events.jsonl                          one line per event, for programs
         transcript.md                         the same for reading
         photos/00-43-12_look.jpg              the frames the `look` tool sent
@@ -287,7 +288,7 @@ class Sessions:
         self._write_json(self.folder / session["folder"] / "session.json", {
             "folder": session["folder"], "conversation_id": session["id"], "started": iso(session["started"]),
             "last": iso(session["last"]), "ended": iso(session.get("ended")), "model": session.get("model"),
-            "voice": session.get("voice"), "counts": session["counts"],
+            "voice": session.get("voice"), "agent": session.get("agent"), "counts": session["counts"],
             "calls": [{**call, "started": iso(call.get("started")), "ended": iso(call.get("ended"))}
                       for call in session["calls"]]})
 

@@ -57,6 +57,7 @@ def log(path, every):
     gauge = Gauge()
     # no pull on power-good: the UPS drives it only weakly, and the Pi's boot-time pull-up keeps it high on battery
     subprocess.run(["pinctrl", "set", str(POWER_GPIO), "pn"], capture_output=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)  # the default folder may not exist yet
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
         w = csv.writer(f)

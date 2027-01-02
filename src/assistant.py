@@ -203,6 +203,11 @@ class Assistant:
         self.announcements = queue.Queue()  # /say requests waiting for the speaker to be free
         self.announce = None  # the one being spoken
         self.call = None  # --live: the conversation with xAI's voice model under way (live.Call)
+        self.sessions = None  # --live: the calls' sessions and their archive (src/sessions.py)
+        if args.live:
+            from sessions import Sessions
+            self.sessions = Sessions.from_env()
+            self.sessions.clean()
 
     # ------------------------------------------------------------ helpers
 
@@ -216,23 +221,28 @@ class Assistant:
         if self.MODES[state] is not None:
             self.ring.set_mode(self.MODES[state])
 
-    def greet(self):
+    def greet(self, how="wake"):
+        """`how`: what called — "wake" (the wake word) or "triki"; a code of sessions.HOW."""
+        if self.args.live and not self.args.session_greet and self.sessions.resumable():
+            # the conversation goes on and the owner asked for no greeting then: the microphone opens at once
+            self.start_call(wait_mic=False, how=how)
+            return self.set_state("live")
         f = random.choice([g for g in self.greetings if g != self.last_greeting] or self.greetings)
         self.last_greeting = f
         self.player.enqueue(f)
         self.set_state("greet")
         if self.args.live:
             # xAI's session is opened while the greeting plays; the microphone is opened when it is over
-            self.start_call(wait_mic=True)
+            self.start_call(wait_mic=True, how=how)
 
-    def start_call(self, wait_mic):
+    def start_call(self, wait_mic, how="button"):
         import live
         self.call = live.Call(ring=self.ring if self.args.leds == "knob" else None, wait_mic=wait_mic,
-                              greet="", mic_device=self.args.mic_device).start()
+                              sessions=self.sessions, how=how, greet="", mic_device=self.args.mic_device).start()
 
     def interrupt(self):
         if self.call:  # hang up: the microphone loop sees the conversation end and goes back to idle
-            self.call.stop("interrupted")
+            self.call.stop("interrupted", "hangup")
             self.log("[STOP] hanging up")
             return
         if self.job:
@@ -568,7 +578,7 @@ class Assistant:
                         mute_until = now + 1.0
                     else:
                         self.log("[TRIKI] press — greeting, then listening")
-                        self.greet()
+                        self.greet("triki")
                     continue
                 if self.button.event.is_set():
                     self.button.event.clear()
@@ -597,7 +607,7 @@ class Assistant:
                     if self.state == "live" and self.call and now - button_listen_t < 1.0:
                         # the same for a call the first click opened: xAI's session isn't ready yet, nothing was sent
                         self.log("[BTN] double click — no conversation")
-                        self.call.stop("a double click, not a call")
+                        self.call.stop("a double click, not a call", "hangup")
                         mute_until = now + 0.5
                         continue
 
@@ -716,6 +726,8 @@ class Assistant:
         if self.call:
             self.call.stop("the assistant is stopping")
             self.call.thread.join(timeout=3)
+        if self.sessions:
+            self.sessions.wait(3)  # the last lines of the archive reach the card
         self.loop.stop()
         self.player.stop()
         self.button.close()
@@ -782,6 +794,10 @@ def main():
                    default=xai_auth.env("RASPIDR_LIVE").lower() in ("1", "on", "yes", "true"),
                    help="the wake word opens a live, full duplex conversation with xAI's voice model (src/live.py) "
                         "instead of STT → Hermes → TTS (default: RASPIDR_LIVE in the environment or .env)")
+    p.add_argument("--session-greet", action=argparse.BooleanOptionalAction,
+                   default=xai_auth.env("RASPIDR_SESSION_GREET", "on").strip().lower() not in ("0", "off", "no", "false"),
+                   help="--live: play the greeting also when the wake word goes on with the conversation of the last "
+                        "half an hour (default: RASPIDR_SESSION_GREET, on); off — the microphone opens at once")
     args = p.parse_args()
 
     if linux and not args.keep_pulseaudio:

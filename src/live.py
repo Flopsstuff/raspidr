@@ -505,6 +505,8 @@ class Conversation:
         self.responding = False  # xAI is making an answer: another cannot be asked for meanwhile
         self.agent = None  # the text agent (src/agent.py), for this call
         self.news = []  # the agent's tasks that ended after their tool call had answered "working": to be told
+        self.telling = False  # tell_news() is at it
+        self.unsaid = False  # xAI has taken such an answer and has not been asked to say it yet
         if args.agent == "on":
             agent = Agent.from_env(on_done=self.agent_done)
             if agent.available():
@@ -792,10 +794,14 @@ class Conversation:
                         else "[LIVE] the knob did not confirm the microphone switch: it is asked again when it is back")
                     return self.end("the model switched the microphone off (mute_microphone)", "muted")
                 return self.end("the model ended it (end_conversation)", "goodbye")
-            if (self.news and not playing and not self.user_talking and not self.responding
-                    and not self.end_after_answer and self.linked.is_set() and now - self.active_at >= AGENT_QUIET):
-                self.tell_news()
+            if ((self.news or self.unsaid) and not self.telling and not playing and not self.user_talking
+                    and not self.responding and not self.end_after_answer and self.linked.is_set()
+                    and now - self.active_at >= AGENT_QUIET):
+                self.telling = True
                 self.active_at = now
+                task = asyncio.create_task(self.tell_news())
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
             if self.agent and self.agent.busy():
                 self.active_at = max(self.active_at, now - max(0.0, self.args.idle - 5))  # it is being waited for
             if self.args.idle and now - self.active_at > self.args.idle:
@@ -1067,25 +1073,36 @@ class Conversation:
         if task.late and not task.reported and task.state in ("done", "failed"):
             self.news.append(task)
 
-    def tell_news(self):
+    async def tell_news(self):
         """Tells the voice model what the agent answered after its tool call had returned, as a message of the
-        agent's, and asks it to say so. watch() calls it once nobody is speaking."""
-        tasks, self.news = self.news, []
+        agent's, and asks it to say so. watch() starts it once nobody is speaking. An answer stays in the queue
+        until xAI has taken it: when the socket fails meanwhile, it is told on the next one."""
         ws = self.ws
-        for task in tasks:
-            task.reported = True
-            if task.state == "done":
-                text = AGENT_NEWS.format(task=one_line(task.label, 300), answer=one_line(task.answer, 1500)
-                                         or "работа сделана, сказать о ней нечего")
-            else:
-                text = AGENT_FAILED.format(task=one_line(task.label, 300), error=one_line(task.why, 300))
-            log(f"[LIVE] the agent's answer goes to xAI, {task.took():.0f} s after the task: "
-                f"{one_line(task.answer or task.why, 200)}")
-            if self.record:
-                self.record.agent(task.answer or task.why, task=task.label, status=task.state)
-            self.post(ws, {"type": "conversation.item.create", "item": {
-                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
-        self.post(ws, {"type": "response.create"})
+        try:
+            while self.news:
+                task = self.news[0]
+                if task.state == "done":
+                    text = AGENT_NEWS.format(task=one_line(task.label, 300), answer=one_line(task.answer, 1500)
+                                             or "работа сделана, сказать о ней нечего")
+                else:
+                    text = AGENT_FAILED.format(task=one_line(task.label, 300), error=one_line(task.why, 300))
+                await ws.send(json.dumps({"type": "conversation.item.create", "item": {
+                    "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}))
+                self.news.pop(0)
+                task.reported = self.unsaid = True
+                log(f"[LIVE] the agent's answer goes to xAI, {task.took():.0f} s after the task: "
+                    f"{one_line(task.answer or task.why, 200)}")
+                if self.record:
+                    self.record.agent(task.answer or task.why, task=task.label, status=task.state)
+            if self.unsaid:
+                await ws.send(json.dumps({"type": "response.create"}))
+                self.unsaid = False
+        except Exception as e:  # noqa: BLE001 - websockets' closing errors
+            log(f"[LIVE] the agent's answer did not reach xAI: {e!r}; it is told when the session is open again")
+            if ws is self.ws:
+                self.drop(f"the socket ended: {e!r}")  # listen() may not have seen it yet
+        finally:
+            self.telling = False
 
     def set_volume(self, arguments):
         """The knob service owns the volume (src/knob.py); this asks it over its socket."""

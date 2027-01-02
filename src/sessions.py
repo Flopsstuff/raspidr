@@ -88,6 +88,7 @@ class Sessions:
         self.writer = None
         self.failed = None  # the last disk error, to log it once and not for every line
         self.named = set()  # the folders given out here: the writer thread makes them a moment later
+        self.private = False  # the archive's own folder has been made the owner's alone
 
     @classmethod
     def from_env(cls, **settings):
@@ -215,18 +216,33 @@ class Sessions:
 
     # the jobs below run in the writer thread only
 
+    def _mkdir(self, path):
+        """Makes the folder `path` of the archive. The archive holds what was said at home and what the camera saw:
+        its folders and files are the owner's alone, whatever the umask."""
+        if not self.private:
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(self.folder, 0o700)  # one made earlier, or by a mkdir that lets the umask in
+            self.private = True
+        inside = len(path.relative_to(self.folder).parts)
+        for part in reversed([path, *path.parents][:inside]):
+            part.mkdir(mode=0o700, exist_ok=True)
+
+    @staticmethod
+    def _private(path, flags):
+        return os.open(path, flags, 0o600)
+
     def _append(self, folder, name, text):
         path = self.folder / folder
-        path.mkdir(parents=True, exist_ok=True)
-        with open(path / name, "a", encoding="utf-8") as f:
+        self._mkdir(path)
+        with open(path / name, "a", encoding="utf-8", opener=self._private) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
 
     def _replace(self, path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self._mkdir(path.parent)
         tmp = path.with_name(path.name + ".tmp")
-        with open(tmp, "wb") as f:
+        with open(tmp, "wb", opener=self._private) as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())

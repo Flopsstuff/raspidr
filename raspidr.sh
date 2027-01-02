@@ -220,6 +220,7 @@ case "${1:-}" in
     fi
     sudo rm -f "$SOUNDCARD_DROPIN/raspidr.conf"
     sudo rmdir "$SOUNDCARD_DROPIN" 2>/dev/null || true
+    sudo systemctl daemon-reload  # again: the one above ran while the drop-in was still there
     systemctl --user unmask pulseaudio.socket pulseaudio.service >/dev/null 2>&1 || true
     rm -f "$PULSE_NOTE"
     echo "units, journal settings and the PulseAudio mask removed (.venv, ~/.config/raspidr, the journal itself"

@@ -388,9 +388,12 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 
 - Live mode: the assistant takes more than 10 s to exit on SIGTERM while a call is open, so systemd kills it; the
   voice model sometimes adds details of its own to the question it passes to `look`.
-- Sessions (2027-01-02): checked on the Mac — `live.py` against xAI with a stand-in for the sound card and the
-  camera: the next call remembers the earlier one, an answer talked over, a torn socket, a conversation xAI does
-  not know. Not yet run on the speaker itself. There is no way yet to start a new conversation before the timeout.
+- Sessions (2027-01-02): checked with `live.py` against xAI and a stand-in for the sound card and the camera, on
+  the Mac and on the speaker: the next call remembers the earlier one, an answer talked over, a torn socket, a
+  conversation xAI does not know. A spoken conversation through the speaker's own microphone has not been checked
+  yet, nor `RASPIDR_SESSION_GREET=off`. Measured: xAI still has a conversation 29.5 min after its last turn and
+  no longer has it after 31; a connection in which nothing is said does not prolong it. There is no way yet to
+  start a new conversation before the timeout, and the web search leaves no line of its own in the archive.
 
 - Groq TTS free tier: 10 requests/min; when the limit is hit we fall back to xAI (a different voice).
 - Only one of the two microphones works (hardware issue), recording is mono; see hardware.md.

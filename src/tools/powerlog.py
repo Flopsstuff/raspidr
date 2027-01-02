@@ -2,14 +2,16 @@
 """
 Power draw of the speaker, estimated from how fast the UPS-Lite battery drains (the CW2015 has no current sensor).
 
-    .venv/bin/python src/tools/powerlog.py log [--every 30] [-o ~/power.csv]      # until Ctrl+C / kill
-    .venv/bin/python src/tools/powerlog.py report [-o ~/power.csv] [--window 10]
+    .venv/bin/python src/tools/powerlog.py log [--every 30] [-o <file>]      # until Ctrl+C / kill
+    .venv/bin/python src/tools/powerlog.py report [-o <file>] [--window 10]
+
+The file is ~/raspidr-data/logs/power.csv unless -o names another: the speaker's logs live in that folder.
 
 log:    every --every s appends time, charge %, cell volts, charger on/off and CPU busy % (of all 4 cores) to a CSV.
         A row with `start` in the charger column opens every run: what follows doesn't continue what came before
         (the speaker may have been off and charged in between).
         Not needed with the Rust knob (RASPIDR_KNOB=rust): it appends every battery reading, one a minute, to
-        ~/.local/state/raspidr/power.csv in this same format — `report -o` that file.
+        that same file in this same format — `report` reads it as it is.
 report: for every stretch on battery (charger off, within one run) — a linear fit of the charge over time → average watts,
         W ≈ %/h / 100 × 3.7 Wh (1000 mAh × 3.7 V nominal), and the same per --window minutes next to the CPU load,
         so quiet and busy stretches can be told apart. The gauge's charge is a model estimate: expect ±10–15%.
@@ -55,6 +57,7 @@ def log(path, every):
     gauge = Gauge()
     # no pull on power-good: the UPS drives it only weakly, and the Pi's boot-time pull-up keeps it high on battery
     subprocess.run(["pinctrl", "set", str(POWER_GPIO), "pn"], capture_output=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)  # the default folder may not exist yet
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
         w = csv.writer(f)
@@ -125,7 +128,7 @@ def report(path, window):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["log", "report"])
-    p.add_argument("-o", "--out", default=os.path.expanduser("~/power.csv"))
+    p.add_argument("-o", "--out", default=os.path.expanduser("~/raspidr-data/logs/power.csv"))
     p.add_argument("--every", type=float, default=30.0, help="log: seconds between samples")
     p.add_argument("--window", type=int, default=10, help="report: minutes per row")
     a = p.parse_args()

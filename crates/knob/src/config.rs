@@ -14,7 +14,7 @@ const LOW_BATTERY: (&str, f64) = ("RASPIDR_LOW_BATTERY", 15.0);
 /// The indicator goes off again this many percent higher, so it doesn't flicker at the threshold.
 const LOW_BATTERY_HYSTERESIS: f64 = 3.0;
 /// Where every battery reading is appended (see powerlog.rs); `off` — nowhere.
-const POWER_LOG: (&str, &str) = ("RASPIDR_POWER_LOG", "~/.local/state/raspidr/power.csv");
+const POWER_LOG: (&str, &str) = ("RASPIDR_POWER_LOG", "~/raspidr-data/logs/power.csv");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Config {
@@ -111,8 +111,8 @@ mod tests {
     #[test]
     fn power_log_path() {
         let home = || Some(PathBuf::from("/home/pi"));
-        assert_eq!(power_log_from(None, home()), Some(PathBuf::from("/home/pi/.local/state/raspidr/power.csv")));
-        assert_eq!(power_log_from(Some(String::new()), home()), Some(PathBuf::from("/home/pi/.local/state/raspidr/power.csv")));
+        assert_eq!(power_log_from(None, home()), Some(PathBuf::from("/home/pi/raspidr-data/logs/power.csv")));
+        assert_eq!(power_log_from(Some(String::new()), home()), Some(PathBuf::from("/home/pi/raspidr-data/logs/power.csv")));
         assert_eq!(power_log_from(Some("~/power.csv".into()), home()), Some(PathBuf::from("/home/pi/power.csv")));
         assert_eq!(power_log_from(Some("/var/tmp/p.csv".into()), home()), Some(PathBuf::from("/var/tmp/p.csv")));
         for off in ["off", "OFF", "0", "no", "false"] {

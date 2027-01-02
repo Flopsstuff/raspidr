@@ -96,10 +96,45 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   model doesn't hear itself and a person can talk over it.
 - **Tools** of the model: `end_conversation` (it hangs up after saying goodbye), `set_volume` (through the knob
   service, in percent or a step up/down), `mute_microphone` (asked to stop listening for good: after its goodbye the
-  knob switches the wake word and the microphone off, as the long press does — only the long press brings them back), `look` (a camera frame described by a second, vision model —
-  `RASPIDR_VISION_MODEL`, always paid through `XAI_API_KEY`: the voice model drops images), and xAI's own web search
+  knob switches the wake word and the microphone off, as the long press does — only the long press brings them back), the three tools of the agent (below), and xAI's own web search
   (on unless `.env` says `RASPIDR_LIVE_WEB_SEARCH=off`).
   Its instructions also carry the date and time, the battery charge and the volume.
+- **The agent** (`src/agent.py`): the voice model talks, its partner does. The partner is Grok Build, xAI's agent
+  for the terminal, installed on the speaker (`curl -fsSL https://x.ai/cli/install.sh | bash`, `grok login`) and
+  run as `grok agent stdio` for the length of a call; `agent.py` speaks ACP (JSON-RPC, a message per line) to it.
+  The voice model has three tools: `call_agent` hands it a task in words, `steer_agent` corrects the task under
+  way (it is interrupted and Grok goes on in the same session with the correction), `control_agent` asks what
+  it is doing or stops it. One task runs at a time, the next ones wait. An answer that comes within 8 s goes
+  back as the tool call's own; a later one is put into the conversation as a message of the agent's, once
+  nobody has spoken for 0.7 s, and the voice model says it aloud. To the user the two are one Iris: the voice model's
+  instructions make it speak of the agent's work in the first person («сейчас посмотрю», «нашла») and never
+  mention an agent. While the agent works the call is not ended
+  for silence; a task is interrupted after 10 minutes, and at the hang-up. A Grok that does not end a task within
+  10 s of being interrupted is stopped, so a hung task cannot hold the queue or the call. The agent's session goes with the
+  conversation: its id is kept in the session's card, and a call that goes on with the conversation opens
+  Grok into the same session (`session/resume`), so it remembers what it did. Grok is ready 1.5–4 s after the
+  call starts and takes about 110 MB, most of it its own program's pages.
+  Grok works in `~/raspidr-data` (`RASPIDR_AGENT_DIR`): the archive of the conversations, `sessions/`, is there
+  for it to read, so are the speaker's logs (`logs/`: the battery's `power.csv`), and `agent/` is for what it
+  makes itself. What it is and what it is for is written in
+  `AGENTS.md` in that folder, the file Grok reads by itself at the start of every session: `agent.py` makes it
+  from its `ABOUT` when it is missing, and it is the owner's to edit from then on. Grok reads it only in a
+  folder it trusts, so `agent.py` has the folder trusted once (`grok --trust inspect`). A folder with many
+  files costs time: with the whole home folder (25 000 files) Grok was ready after 14 s, not 2–5.
+  Every tool of Grok's is approved (`RASPIDR_AGENT_APPROVE`): nobody is there to press "allow". So it is
+  confined (`RASPIDR_AGENT_SANDBOX`): Grok's own sandbox needs Landlock, which the Raspberry Pi kernel does not
+  have, so `agent.py` starts it under bubblewrap — the system is read-only, the home folder is writable, `/tmp`
+  and `/run` are its own, it sees no other process, has no sudo, no sound card and no GPIO; `~/.ssh`, the
+  project's `.env` and the speaker's sign-in to xAI are hidden from it. `folder` leaves only the agent's folder
+  writable, `off` takes the confinement away — the agent is then
+  the user, who has sudo without a password. In every mode Grok's environment is the assistant's without the
+  speaker's settings and keys and without the owner's ssh agent. What the confinement is not: a defence against
+  an agent that rewrites what runs outside it later. The home folder holds the speaker's own code and `~/.bashrc`,
+  and `~/.grok` — Grok's program and the record of the folders it trusts — is writable in both confined modes; the
+  owner has judged that out of scope for a speaker with one owner. With `--sessions off` the agent is not used at
+  all: Grok keeps its sessions on disk, and that mode promises that nothing is kept. `.venv/bin/python src/agent.py "…"` gives it a task by hand.
+  The camera is not part of the live mode for now: the `look` tool is gone, and `src/camera.py` waits for the
+  agent to take it over.
 - **In the assistant** (state `live`): the greeting plays while the session opens (~1.2–1.8 s), and what the
   microphone heard meanwhile is sent once it is ready; the button hangs up; a minute of silence ends the call.
 - **Sessions** (`src/sessions.py`): a call within half an hour of the last thing said (`RASPIDR_SESSION_TIMEOUT_MIN`)
@@ -111,8 +146,8 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   audio loop goes on. `RASPIDR_SESSION_GREET=off` skips the greeting when the conversation goes on.
 - **Archive**: every session has a folder, `~/raspidr-data/sessions/2027-01/2027-01-02_00-41-07/` (the local time
   its first call started; `RASPIDR_SESSIONS_DIR`): `events.jsonl` — a line per event (the turns, the tool calls and
-  their answers, the start and the end of every call, reconnections), `transcript.md` — the same for reading,
-  `session.json` — its card, `photos/` — the frames `look` sent. No audio is kept. It is written as the call goes,
+  their answers, the agent's late answers, the start and the end of every call, reconnections), `transcript.md` — the same for reading,
+  `session.json` — its card (with the id of the agent's session). No audio is kept. It is written as the call goes,
   by a thread of its own, every line forced to the card. A call in which nothing was said leaves no trace, and a
   session gets its folder with its first turn: the wake word goes off by mistake now and then. xAI keeps nothing of
   an answer the user talked over and sends no final text for it, so `live.py` puts the text of every answer together
@@ -120,10 +155,11 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   with the seconds. Sessions older than `RASPIDR_SESSIONS_KEEP_DAYS` (a year) are deleted, and the oldest ones when
   the card has less than `RASPIDR_SESSIONS_MIN_FREE_GB` free — unless the archive is too small to be the cause.
   `.venv/bin/python src/sessions.py` lists the archive, `--clean` cleans it now. The archive holds what was said at
-  home and what the camera saw: it lives outside the project and is never deployed or committed.
+  home: it lives outside the project and is never deployed or committed.
 - **Voice**: `RASPIDR_LIVE_VOICE` (default `luna`; any xAI voice). The greetings in `sounds/greetings/` are recorded
   in the same voice by `src/tools/make_greetings.py` from `phrases.tsv`.
-- **Cost** (2027-01-01): 13–14 % of all cores during a call (2 % idle), 16 % with the camera running.
+- **Cost** (2027-01-01): 13–14 % of all cores during a call (2 % idle); the agent adds about a quarter of one core
+  while it works on a task and nothing while it waits.
 
 ## Encoder: knob service
 
@@ -141,7 +177,7 @@ It exists twice, with the same behavior and the same socket protocol; `RASPIDR_K
 | Triki token | yes | no |
 | thresholds | in the code | `RASPIDR_SHUTDOWN_VOLTS` (3.6), `RASPIDR_LOW_BATTERY` (15) in `.env` |
 | volume after a boot | the speaker's maximum (the sound card's boot script resets it) | the level it had: kept in `knob.json`, put back at start |
-| battery on record | `tools/powerlog.py log`, run by hand | every reading, one a minute, appended to `RASPIDR_POWER_LOG` (`~/.local/state/raspidr/power.csv`) |
+| battery on record | `tools/powerlog.py log`, run by hand | every reading, one a minute, appended to `RASPIDR_POWER_LOG` (`~/raspidr-data/logs/power.csv`) |
 
 The Rust knob is not a rewrite of the behavior: its ring is checked frame by frame against `leds.py`
 (`crates/knob/tests/golden`), and the table below holds for both.
@@ -260,7 +296,8 @@ utterance (PCM) → voice.stt(language auto-detected, prompt «хэй пидор
 | `sessions.py` | `Sessions`: which xAI conversation a call goes on with, and the archive of sessions (events, transcript, frames) with its cleaning; no audio, no network; on its own — lists or cleans the archive |
 | `aec.py` | `EchoCanceller`: libspeexdsp's echo canceller and preprocessor through ctypes |
 | `xai_auth.py` | sign-in to the xAI subscription (device code), token store, client secrets for a session; `env()` — a setting from the environment or `.env` |
-| `camera.py` | `Camera`: `rpicam-vid` kept running during a call, `shot()` returns the newest frame at once |
+| `agent.py` | `Agent`: Grok Build run under bubblewrap for a call and spoken to in ACP — tasks, corrections, stop, status; on its own — a task from the command line |
+| `camera.py` | `Camera`: `rpicam-vid` kept running, `shot()` returns the newest frame at once; not used by the live mode at the moment |
 | `voice.py` | Groq/xAI STT and TTS, `api_key()` (environment or `.env` in the root); written by a separate session |
 | `tools/hwtest.py` | checks all hardware (I2C, UPS, ring, encoder, speakers, microphones) |
 | `tools/micmeter.py`, `tools/micprobe.py` | microphone levels on the ring; "which mic goes to which channel" |
@@ -319,7 +356,9 @@ variable is explained there. It is gitignored and shipped to the Pi by `deploy.s
 `PI_HOST`, `PI_DIR` (deploy target), `HERMES_API_URL`, `HERMES_API_KEY`, `HERMES_MODEL`, `GROQ_API_KEY`,
 `XAI_API_KEY` (also used by the training scripts), `RASPIDR_API_TOKEN`, `RASPIDR_API_PORT` (the `/say` API),
 `TRIKI_NAME` (the Triki token), `RASPIDR_WAKE_MODEL` (the wake word model), `RASPIDR_LIVE` and its `RASPIDR_LIVE_VOICE`,
-`RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL`, `RASPIDR_VISION_MODEL` (live mode),
+`RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL` (live mode), `RASPIDR_AGENT` and its
+`RASPIDR_AGENT_BIN`, `RASPIDR_AGENT_DIR`, `RASPIDR_AGENT_MODEL`, `RASPIDR_AGENT_EFFORT`, `RASPIDR_AGENT_SANDBOX`,
+`RASPIDR_AGENT_APPROVE` (the text agent),
 `RASPIDR_SESSION_TIMEOUT_MIN`, `RASPIDR_SESSIONS_DIR`, `RASPIDR_SESSIONS_KEEP_DAYS`, `RASPIDR_SESSIONS_MIN_FREE_GB`,
 `RASPIDR_SESSION_GREET` (its sessions and their archive). No hosts or addresses are hardcoded anywhere else.
 
@@ -386,8 +425,7 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 
 ## Known issues and next steps
 
-- Live mode: the assistant takes more than 10 s to exit on SIGTERM while a call is open, so systemd kills it; the
-  voice model sometimes adds details of its own to the question it passes to `look`.
+- Live mode: the assistant takes more than 10 s to exit on SIGTERM while a call is open, so systemd kills it.
 - Sessions (2027-01-02): checked with `live.py` against xAI and a stand-in for the sound card and the camera, on
   the Mac and on the speaker: the next call remembers the earlier one, an answer talked over, a torn socket, a
   conversation xAI does not know. A spoken conversation through the speaker's own microphone has not been checked

@@ -7,7 +7,8 @@ conversation id, so the model remembers the earlier calls (xAI's session resumpt
 
     <archive>/current.json                    the session that is open, to outlive a restart or a reboot
     <archive>/2027-01/2027-01-02_00-41-07/    one session, named by the local time its first call started
-        session.json                          its card: conversation id, calls, model, voice, counters
+        session.json                          its card: conversation id, calls, model, voice, counters, and
+                                              the id of the text agent's session (src/agent.py)
         events.jsonl                          one line per event, for programs
         transcript.md                         the same for reading
         photos/00-43-12_look.jpg              the frames the `look` tool sent
@@ -287,7 +288,7 @@ class Sessions:
         self._write_json(self.folder / session["folder"] / "session.json", {
             "folder": session["folder"], "conversation_id": session["id"], "started": iso(session["started"]),
             "last": iso(session["last"]), "ended": iso(session.get("ended")), "model": session.get("model"),
-            "voice": session.get("voice"), "counts": session["counts"],
+            "voice": session.get("voice"), "agent": session.get("agent"), "counts": session["counts"],
             "calls": [{**call, "started": iso(call.get("started")), "ended": iso(call.get("ended"))}
                       for call in session["calls"]]})
 
@@ -417,6 +418,31 @@ class Call:
             self.session.update({k: v for k, v in (("model", model), ("voice", voice)) if v})
             return self.resumed
 
+    @property
+    def agent_id(self):
+        """The text agent's session (src/agent.py) this conversation has worked with, None when it has none yet:
+        what a call that goes on with the conversation opens the agent into."""
+        with self.sessions.lock:
+            return self.session.get("agent") if self.session and self.resumed else None
+
+    def set_agent(self, agent_id):
+        """The text agent's session of this conversation, for its next calls."""
+        s = self.sessions
+        with s.lock:
+            if self.over or not self.session or self.session.get("agent") == agent_id:
+                return
+            self.session["agent"] = agent_id
+            if self.card:  # the session is on record already; else it goes there with its first event
+                copy = self._copy()
+                s._put(s._write_card, copy)
+                s._put(s._write_current, copy)
+
+    def agent(self, text, task=None, status=None):
+        """What the text agent answered after the tool call that gave it the task had returned: it was told to
+        the voice model as a message of its own, which xAI keeps like a turn."""
+        self._event("agent", text=one_line(text), **({"task": one_line(task, 300)} if task else {}),
+                    **({"status": status} if status else {}))
+
     @staticmethod
     def _new_session(conversation_id, started, **known):
         return {"id": conversation_id, "folder": None, "started": started, "last": started, "kept": 0, "calls": [],
@@ -491,7 +517,9 @@ class Call:
                         f"--- звонок окончен {s.local(now):%H:%M:%S}: {WHY['dropped']} ---\n")
             s._finish(old, now)
             s.log(f"[SESSIONS] xAI has forgotten {old['folder']} in the middle of a call: a new session from here")
-            self.session = self._new_session(old["id"], now, **{k: old[k] for k in ("model", "voice") if k in old})
+            # the text agent's session is carried over: Grok still has all of its own, whatever xAI has forgotten
+            self.session = self._new_session(old["id"], now,
+                                             **{k: old[k] for k in ("model", "voice", "agent") if k in old})
             self.card, self.started, self.resumed, self.replayed, self.forgotten = None, now, False, 0, True
             return False
 
@@ -597,6 +625,8 @@ class Call:
             elif kind == "tool_result":
                 line = (f"{clock}         ← {fields['name']}: {compact(fields.get('output'))}"
                         + (f"  {fields['photo']}" if fields.get("photo") else "") + "\n")
+            elif kind == "agent":
+                line = f"{clock}         ⇐ агент: {fields['text']}\n"
             elif kind == "interrupted":
                 line = f"{clock}         (перебили{self._heard(fields)})\n"
             elif kind == "reconnect":
@@ -610,10 +640,10 @@ class Call:
             elif kind == "tool_call":
                 counts["tools"] += 1
             # what xAI keeps of it: nothing of an answer that was talked over
-            if kind in ("user", "tool_result") or (kind == "assistant" and not fields.get("interrupted")):
+            if kind in ("user", "tool_result", "agent") or (kind == "assistant" and not fields.get("interrupted")):
                 self.session["kept"] += 1
             self._write(kind, now, fields, line)
-            if kind in ("user", "assistant", "tool_result"):
+            if kind in ("user", "assistant", "tool_result", "agent"):
                 s._put(s._write_current, self._copy())
 
 

@@ -1,5 +1,6 @@
 """
-The speaker's camera for the live conversation's `look` tool (src/live.py).
+The speaker's camera. It was made for the live conversation's `look` tool, which is gone: the voice model's
+partner, the text agent (src/agent.py), is to take the camera over, and until then nothing starts it.
 
 Taking one photo is slow on the Pi Zero 2 W: rpicam-still needs about seven seconds to start, and four for a shot even
 when it is already running (it reconfigures the sensor for every one). So for the length of a conversation rpicam-vid

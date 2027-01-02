@@ -511,7 +511,10 @@ class Conversation:
         self.news = []  # the agent's tasks that ended after their tool call had answered "working": to be told
         self.telling = False  # tell_news() is at it
         self.unsaid = False  # xAI has taken such an answer and has not been asked to say it yet
-        if args.agent == "on":
+        if args.agent == "on" and sessions is None:
+            # Grok keeps every session of its own on disk, with the tasks and the answers
+            log("[LIVE] no agent for this conversation: nothing is to be kept of it (--sessions off)")
+        elif args.agent == "on":
             agent = Agent.from_env(on_done=self.agent_done)
             if agent.available():
                 self.agent = agent
@@ -1296,7 +1299,8 @@ def parser():
                         "for the length of the conversation (default: RASPIDR_AGENT, on)")
     parser.add_argument("--sessions", choices=("on", "off"), default="on", help="the conversation is a call of a "
                         "session (src/sessions.py): it goes on with the earlier one within the timeout and is kept in "
-                        "the archive; off — it starts from nothing and nothing is kept")
+                        "the archive; off — it starts from nothing and nothing is kept, so the "
+                        "text agent, whose sessions Grok keeps on disk, stays out of it")
     parser.add_argument("--dump", help="write <name>-mic/-played/-clean.wav of the whole conversation")
     parser.add_argument("--verbose", action="store_true", help="log every event of xAI")
     return parser

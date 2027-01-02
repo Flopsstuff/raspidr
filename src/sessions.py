@@ -516,7 +516,9 @@ class Call:
                         f"--- звонок окончен {s.local(now):%H:%M:%S}: {WHY['dropped']} ---\n")
             s._finish(old, now)
             s.log(f"[SESSIONS] xAI has forgotten {old['folder']} in the middle of a call: a new session from here")
-            self.session = self._new_session(old["id"], now, **{k: old[k] for k in ("model", "voice") if k in old})
+            # the text agent's session is carried over: Grok still has all of its own, whatever xAI has forgotten
+            self.session = self._new_session(old["id"], now,
+                                             **{k: old[k] for k in ("model", "voice", "agent") if k in old})
             self.card, self.started, self.resumed, self.replayed, self.forgotten = None, now, False, 0, True
             return False
 

@@ -111,12 +111,18 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   conversation: its id is kept in the session's card, and a call that goes on with the conversation opens
   Grok into the same session (`session/resume`), so it remembers what it did. Grok is ready 1.5–4 s after the
   call starts and takes about 110 MB, most of it its own program's pages.
+  Grok works in `~/raspidr-data` (`RASPIDR_AGENT_DIR`): the archive of the conversations, `sessions/`, is there
+  for it to read, and `agent/` is for what it makes itself. What it is and what it is for is written in
+  `AGENTS.md` in that folder, the file Grok reads by itself at the start of every session: `agent.py` makes it
+  from its `ABOUT` when it is missing, and it is the owner's to edit from then on. Grok reads it only in a
+  folder it trusts, so `agent.py` has the folder trusted once (`grok --trust inspect`). A folder with many
+  files costs time: with the whole home folder (25 000 files) Grok was ready after 14 s, not 2–5.
   Every tool of Grok's is approved (`RASPIDR_AGENT_APPROVE`): nobody is there to press "allow". So it is
   confined (`RASPIDR_AGENT_SANDBOX`): Grok's own sandbox needs Landlock, which the Raspberry Pi kernel does not
   have, so `agent.py` starts it under bubblewrap — the system is read-only, the home folder is writable, `/tmp`
   and `/run` are its own, it sees no other process, has no sudo, no sound card and no GPIO; `~/.ssh`, the
   project's `.env` and the speaker's sign-in to xAI are hidden from it. `folder` leaves only the agent's folder
-  (`RASPIDR_AGENT_DIR`, `~/raspidr-data/agent`) writable, `off` takes the confinement away — the agent is then
+  writable, `off` takes the confinement away — the agent is then
   the user, who has sudo without a password. `.venv/bin/python src/agent.py "…"` gives it a task by hand.
   The camera is not part of the live mode for now: the `look` tool is gone, and `src/camera.py` waits for the
   agent to take it over.

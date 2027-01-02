@@ -12,12 +12,18 @@ task is one `session/prompt`; its answer is the last stretch of text Grok says, 
 a time, the next ones wait in a queue here. `steer()` interrupts the running task (`session/cancel`) and gives Grok a
 correction in the same session, so it goes on with what it knows; `stop()` interrupts it and drops the queue.
 
+Grok works in one folder, ~/raspidr-data by default: the archive of the speaker's conversations (`sessions/`,
+src/sessions.py) is there for it to read, and `agent/` is for what it makes itself. What it is and what it is for
+is written in AGENTS.md in that folder — the file Grok reads by itself at the start of every session. It is made
+from ABOUT below when it is missing and is the owner's to edit from then on. Grok reads it only in a folder it
+trusts, so the folder is trusted once (`grok --trust`).
+
 Grok is started with every tool approved (nobody is there to press "allow") and confined by bubblewrap, since the
 kernel of Raspberry Pi OS has no Landlock and Grok's own sandbox refuses to start without it:
 
     home    (default) the system is read-only, the home folder is writable, /tmp and /run are the agent's own and
             empty; no sudo (no new privileges), no other processes in sight, no sound card, no GPIO
-    folder  as home, but only the agent's folder and ~/.grok are writable
+    folder  as home, but only the agent's folder (the archive included) and ~/.grok are writable
     off     no confinement: Grok is the user, and on the speaker the user has sudo without a password
 
 In both confined modes what gives access to other things is hidden: ~/.ssh, ~/.gnupg, the project's .env (the API
@@ -27,7 +33,7 @@ keys) and the speaker's sign-in to xAI. The network stays open: Grok needs it.
     python src/agent.py --resume <session id> "..."    in an earlier session
 
 Settings (.env), all optional: RASPIDR_AGENT_BIN (~/.grok/bin/grok, else `grok` on PATH), RASPIDR_AGENT_DIR (the
-agent's folder, ~/raspidr-data/agent), RASPIDR_AGENT_MODEL and RASPIDR_AGENT_EFFORT (Grok's own defaults),
+agent's folder, ~/raspidr-data), RASPIDR_AGENT_MODEL and RASPIDR_AGENT_EFFORT (Grok's own defaults),
 RASPIDR_AGENT_SANDBOX (home | folder | off) and RASPIDR_AGENT_APPROVE (all | none: with none every tool that asks
 for approval is refused, so the agent only reads).
 """
@@ -48,14 +54,62 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 OPEN_WAIT = 30.0  # s Grok has for every step of opening its session
 TASK_LIMIT = 600.0  # s a task may take before it is interrupted
 SANDBOXES = ("home", "folder", "off")
-RULES = (
-    "Ты работаешь в паре с Ирис — голосовым ассистентом умной колонки. Задачи тебе передаёт она, со слов человека, "
-    "который говорит с колонкой вслух, а твой ответ она перескажет голосом. Поэтому отвечай коротко и по делу: "
-    "обычным текстом, без разметки, списков, таблиц и кода, на языке задачи. Подробности, которые не уместить в "
-    "пару фраз, сохрани в файл в рабочей папке и скажи, как он называется. Переспросить ты не можешь: если без "
-    "уточнения никак — скажи в ответе, чего именно не хватает. Ты работаешь на самой колонке, это Raspberry Pi "
-    "Zero 2 W с 416 МБ памяти: не запускай тяжёлых процессов и не ставь больших пакетов."
-)
+FOLDER = "~/raspidr-data"
+ABOUT_FILE = "AGENTS.md"  # what Grok reads by itself in its folder
+ABOUT = """\
+# Ирис: агент колонки
+
+Ты — агент умной колонки по имени Ирис. Колонка — это Raspberry Pi Zero 2 W с микрофоном, динамиками, камерой и
+батареей. Она стоит дома у владельца и разговаривает с ним голосом.
+
+## Кто ты и зачем
+
+У колонки две половины, они работают в паре:
+
+- **голосовая модель** разговаривает: слышит человека и сразу отвечает ему вслух, коротко;
+- **ты** делаешь: ищешь и читаешь в интернете, считаешь, пишешь и запускаешь программы, работаешь с файлами,
+  смотришь, что происходит на самой колонке, находишь, о чём говорили раньше.
+
+Задачи тебе передаёт голосовая модель — со слов человека, который говорит с колонкой. Ты его не слышишь, и он
+тебя не слышит: твой ответ голосовая модель перескажет вслух. Для человека вы одна Ирис, поэтому о себе говори
+в женском роде.
+
+## Как отвечать
+
+- Коротко и по делу, одной-тремя фразами: это будет сказано голосом.
+- Обычным текстом: без разметки, списков, таблиц, кода и ссылок. Числа и названия пиши так, как их удобно
+  произнести.
+- На языке задачи, обычно это русский.
+- Подробности, которые не уместить в пару фраз, сохрани в файл в папке `agent/` и скажи, как он называется.
+- Переспросить нельзя. Если без уточнения никак — скажи в ответе, чего именно не хватает.
+- Не выдумывай: если не получилось или ты не знаешь — так и скажи.
+- Тебя могут прервать и прислать поправку: продолжай ту же задачу с её учётом.
+
+## Где ты работаешь
+
+Твоя рабочая папка — эта:
+
+- `{sessions}` — архив разговоров колонки, по папке на разговор: `ГГГГ-ММ/ГГГГ-ММ-ДД_чч-мм-сс/`. В каждой лежат
+  `transcript.md` (разговор для чтения), `events.jsonl` (он же по событиям) и `session.json` (карточка);
+  `current.json` рядом с месяцами — разговор, который идёт сейчас. Здесь ищи, о чём говорили раньше. Архив ведёт
+  сама колонка: читай его, но не меняй и не удаляй.
+- `agent/` — твоя папка: всё, что создаёшь сама, клади сюда.
+- `AGENTS.md` — этот файл.
+
+Что ещё есть на колонке:
+
+- `~/raspidr/` — её программа; как всё устроено, написано в `~/raspidr/docs/`.
+- `~/.local/state/raspidr/power.csv` — журнал батареи, строка в минуту: время, заряд в процентах, напряжение,
+  стоит ли на зарядке (1 — да), загрузка процессора.
+
+## Ограничения
+
+- Ты в песочнице: система доступна только на чтение, `sudo` не работает, звуковая карта, кольцо, ручка и камера
+  тебе недоступны, ключи и пароли скрыты. Не пытайся это обойти — скажи, что так нельзя.
+- Памяти 416 МБ, процессор слабый, питание от батареи: не запускай тяжёлых и долгих процессов и не ставь
+  больших пакетов.
+- Программу колонки в `~/raspidr/` не меняй, пока об этом прямо не попросили.
+"""
 STEER = ("Поправка к задаче, которую ты сейчас выполнял и которую я прервала: {text}\n"
          "Продолжай ту же задачу с учётом поправки.")
 
@@ -137,13 +191,13 @@ class Agent:
     """Grok for one call. `on_done(task)` is called, from a thread of the agent's, when a task is over."""
 
     def __init__(self, folder=None, binary=None, model=None, effort=None, sandbox="home", approve=True,
-                 on_done=None, on_step=None, log=log, rules=RULES):
-        self.folder = pathlib.Path(folder or "~/raspidr-data/agent").expanduser()
+                 on_done=None, on_step=None, log=log):
+        self.folder = pathlib.Path(folder or FOLDER).expanduser()
         self.binary = self.find(binary)
         self.model, self.effort = model or None, effort or None
         self.sandbox = sandbox if sandbox in SANDBOXES else "home"
         self.approve = approve
-        self.on_done, self.on_step, self.log, self.rules = on_done, on_step, log, rules
+        self.on_done, self.on_step, self.log = on_done, on_step, log
         self.lock = threading.RLock()  # the tasks, the session and the answers awaited
         self.writing = threading.Lock()  # Grok's stdin
         self.proc = None
@@ -192,8 +246,8 @@ class Agent:
                 raise AgentError("the agent is closed")
             if not self.binary:
                 raise AgentError("Grok is not installed (https://x.ai/cli/install.sh)")
-            self.folder.mkdir(parents=True, exist_ok=True)
             cmd = confinement(self.sandbox, self.folder) + [self.binary, "agent"]
+            self._prepare()
             cmd += ["--always-approve"] if self.approve else []
             cmd += ["--model", self.model] if self.model else []
             cmd += ["--reasoning-effort", self.effort] if self.effort else []
@@ -205,6 +259,44 @@ class Agent:
                 raise AgentError(f"Grok did not start: {e}") from e
             threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
+
+    def _prepare(self):
+        """The agent's folder as Grok is to find it: with AGENTS.md, which says what the agent is, and trusted,
+        so that Grok reads it. Neither is done twice: the file is the owner's once it exists."""
+        own = self.folder / "agent"
+        try:
+            own.mkdir(parents=True, exist_ok=True)
+            about = self.folder / ABOUT_FILE
+            if not about.exists():
+                sessions = pathlib.Path(env("RASPIDR_SESSIONS_DIR", "").strip() or f"{FOLDER}/sessions").expanduser()
+                try:
+                    where = f"{sessions.relative_to(self.folder)}/"
+                except ValueError:
+                    where = f"{sessions}/"
+                about.write_text(ABOUT.replace("{sessions}", where), encoding="utf-8")
+                self.log(f"[AGENT] wrote {about}: what the agent is and what it is for")
+        except OSError as e:
+            raise AgentError(f"the agent's folder {self.folder} cannot be prepared: {e}") from e
+        if self._trusted():
+            return
+        try:  # the documented way to trust a folder without Grok's screen
+            subprocess.run([self.binary, "--trust", "inspect"], cwd=str(self.folder), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.log(f"[AGENT] Grok was not told to trust {self.folder}: {e!r}")
+        self.log(f"[AGENT] Grok {'now trusts' if self._trusted() else 'does not trust'} {self.folder}"
+                 f"{'' if self._trusted() else f': it will not read {ABOUT_FILE} there'}")
+
+    def _trusted(self):
+        """Whether Grok trusts the agent's folder: only then does it read AGENTS.md there."""
+        home = pathlib.Path(os.environ.get("GROK_HOME") or "~/.grok").expanduser()
+        try:
+            import tomllib
+            with open(home / "trusted_folders.toml", "rb") as f:
+                folders = tomllib.load(f).get("folders") or {}
+        except (ImportError, OSError, ValueError):
+            return False
+        return (folders.get(str(self.folder.resolve())) or {}).get("trusted") is True
 
     def open(self, resume=None):
         """Opens Grok's session: the one with the id `resume`, else (or when Grok no longer has it) a new one.
@@ -224,7 +316,7 @@ class Agent:
                 self.log(f"[AGENT] Grok does not go on with the session {resume}: {e}; a new one")
         resumed = session is not None
         if not session:
-            session = self._request("session/new", {**base, "_meta": {**mode, "rules": self.rules}}).get("sessionId")
+            session = self._request("session/new", {**base, "_meta": mode}).get("sessionId")
             if not session:
                 raise AgentError("Grok opened no session")
         with self.lock:

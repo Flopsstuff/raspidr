@@ -102,6 +102,25 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   Its instructions also carry the date and time, the battery charge and the volume.
 - **In the assistant** (state `live`): the greeting plays while the session opens (~1.2–1.8 s), and what the
   microphone heard meanwhile is sent once it is ready; the button hangs up; a minute of silence ends the call.
+- **Sessions** (`src/sessions.py`): a call within half an hour of the last thing said (`RASPIDR_SESSION_TIMEOUT_MIN`)
+  is opened into the same xAI conversation — `&conversation_id=` in the address, `resumption` in the settings — so the
+  model remembers the earlier calls: «пока» ends a call, not the conversation. The open session is kept in
+  `current.json` and outlives a restart and a reboot. xAI does not say when it has forgotten a conversation, it
+  starts an empty one under the same id: nothing replayed where something was kept means a new session. When the
+  socket drops in the middle of a call it is opened again into the same conversation (three attempts) while the
+  audio loop goes on. `RASPIDR_SESSION_GREET=off` skips the greeting when the conversation goes on.
+- **Archive**: every session has a folder, `~/raspidr-data/sessions/2027-01/2027-01-02_00-41-07/` (the local time
+  its first call started; `RASPIDR_SESSIONS_DIR`): `events.jsonl` — a line per event (the turns, the tool calls and
+  their answers, the start and the end of every call, reconnections), `transcript.md` — the same for reading,
+  `session.json` — its card, `photos/` — the frames `look` sent. No audio is kept. It is written as the call goes,
+  by a thread of its own, every line forced to the card. A call in which nothing was said leaves no trace, and a
+  session gets its folder with its first turn: the wake word goes off by mistake now and then. xAI keeps nothing of
+  an answer the user talked over and sends no final text for it, so `live.py` puts the text of every answer together
+  from its pieces; `transcript.md` shows about as much of a cut answer as was played, `events.jsonl` has all of it
+  with the seconds. Sessions older than `RASPIDR_SESSIONS_KEEP_DAYS` (a year) are deleted, and the oldest ones when
+  the card has less than `RASPIDR_SESSIONS_MIN_FREE_GB` free — unless the archive is too small to be the cause.
+  `.venv/bin/python src/sessions.py` lists the archive, `--clean` cleans it now. The archive holds what was said at
+  home and what the camera saw: it lives outside the project and is never deployed or committed.
 - **Voice**: `RASPIDR_LIVE_VOICE` (default `luna`; any xAI voice). The greetings in `sounds/greetings/` are recorded
   in the same voice by `src/tools/make_greetings.py` from `phrases.tsv`.
 - **Cost** (2027-01-01): 13–14 % of all cores during a call (2 % idle), 16 % with the camera running.
@@ -238,6 +257,7 @@ utterance (PCM) → voice.stt(language auto-detected, prompt «хэй пидор
 | `controls.py` | `KnobLink` — the assistant's side of the knob socket (acts as its ring and button); `InterruptButton` — GPIO23 directly / Enter on the Mac |
 | `hermes.py` | streaming Hermes client (stdlib, SSE) |
 | `live.py` | live mode: the duplex audio loop (`Duplex`), the realtime session with xAI's voice model and its tools (`Conversation`), a call in a thread for the assistant (`Call`); on its own — a conversation without the assistant, `--calibrate` |
+| `sessions.py` | `Sessions`: which xAI conversation a call goes on with, and the archive of sessions (events, transcript, frames) with its cleaning; no audio, no network; on its own — lists or cleans the archive |
 | `aec.py` | `EchoCanceller`: libspeexdsp's echo canceller and preprocessor through ctypes |
 | `xai_auth.py` | sign-in to the xAI subscription (device code), token store, client secrets for a session; `env()` — a setting from the environment or `.env` |
 | `camera.py` | `Camera`: `rpicam-vid` kept running during a call, `shot()` returns the newest frame at once |
@@ -299,7 +319,9 @@ variable is explained there. It is gitignored and shipped to the Pi by `deploy.s
 `PI_HOST`, `PI_DIR` (deploy target), `HERMES_API_URL`, `HERMES_API_KEY`, `HERMES_MODEL`, `GROQ_API_KEY`,
 `XAI_API_KEY` (also used by the training scripts), `RASPIDR_API_TOKEN`, `RASPIDR_API_PORT` (the `/say` API),
 `TRIKI_NAME` (the Triki token), `RASPIDR_WAKE_MODEL` (the wake word model), `RASPIDR_LIVE` and its `RASPIDR_LIVE_VOICE`,
-`RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL`, `RASPIDR_VISION_MODEL` (live mode). No hosts or addresses are hardcoded anywhere else.
+`RASPIDR_XAI_CLIENT_ID`, `RASPIDR_XAI_AUTH`, `RASPIDR_LIVE_MODEL`, `RASPIDR_VISION_MODEL` (live mode),
+`RASPIDR_SESSION_TIMEOUT_MIN`, `RASPIDR_SESSIONS_DIR`, `RASPIDR_SESSIONS_KEEP_DAYS`, `RASPIDR_SESSIONS_MIN_FREE_GB`,
+`RASPIDR_SESSION_GREET` (its sessions and their archive). No hosts or addresses are hardcoded anywhere else.
 
 Main `src/assistant.py` flags: `--text "вопрос"` (question text, no microphone), `--no-wake`,
 `--leds knob|pi|console|off` (Pi default `knob`), `--gate-db 8` (0 — wake word models on every frame),
@@ -366,6 +388,12 @@ Caution when killing by hand: `pkill -f "…assistant.py"` in the same ssh comma
 
 - Live mode: the assistant takes more than 10 s to exit on SIGTERM while a call is open, so systemd kills it; the
   voice model sometimes adds details of its own to the question it passes to `look`.
+- Sessions (2027-01-02): checked with `live.py` against xAI and a stand-in for the sound card and the camera, on
+  the Mac and on the speaker: the next call remembers the earlier one, an answer talked over, a torn socket, a
+  conversation xAI does not know. A spoken conversation through the speaker's own microphone has not been checked
+  yet, nor `RASPIDR_SESSION_GREET=off`. Measured: xAI still has a conversation 29.5 min after its last turn and
+  no longer has it after 31; a connection in which nothing is said does not prolong it. There is no way yet to
+  start a new conversation before the timeout, and the web search leaves no line of its own in the archive.
 
 - Groq TTS free tier: 10 requests/min; when the limit is hit we fall back to xAI (a different voice).
 - Only one of the two microphones works (hardware issue), recording is mono; see hardware.md.

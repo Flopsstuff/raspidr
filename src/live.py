@@ -32,6 +32,13 @@ answer comes back to it as text.
 
 The ring and the button belong to the knob service (src/knob.py); this only asks it for the ring's mode.
 
+A conversation is one call of a session (src/sessions.py): within the session's timeout the next call is opened
+into the same xAI conversation (`&conversation_id=` and `resumption` in the settings), so the model remembers what was
+said before, and the turns, the tool calls and the frames of `look` go to the session's folder of the archive. xAI
+keeps nothing of an answer the user talked over and sends no final text for it, so the text of every answer is put
+together here from its pieces. When the socket drops in the middle of a call it is opened again into the same
+conversation: the audio loop goes on meanwhile.
+
 The assistant (src/assistant.py --live) holds a conversation as a `Call`, in a thread of its own: it is started at
 the wake word, while the recorded greeting plays, and its microphone is opened when the greeting is over. What the
 microphone hears before xAI's session is ready is kept and sent as soon as it is, so nothing said is lost.
@@ -52,6 +59,7 @@ import termios
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
@@ -68,6 +76,9 @@ STALE_FRAMES = 4  # microphone frames waiting to be read beyond which the loop h
 F_SETPIPE_SZ = 1031  # fcntl: the size of a pipe (Linux)
 CONNECT_WAIT = 10.0  # s xAI has to open the session's socket
 SETUP_WAIT = 5.0  # s xAI has to take the session's settings
+RECONNECT_TRIES = 3  # attempts to open the session again when the socket dropped in the middle of a call
+STABLE_S = 10.0  # s a socket has to last for the next drop to get a new set of attempts
+KEPT_FRAMES = 150  # microphone frames (3 s) kept for xAI while there is no connection: older ones are stale
 METER = 5.0  # s between two lines about the levels
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "raspidr" / "live.json"
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
@@ -391,7 +402,7 @@ def instructions(args, volume=None, battery=None, camera=False):
     return text
 
 
-def session_update(args, ring=None, camera=False):
+def session_update(args, ring=None, camera=False, resumption=False):
     detection = {"type": "server_vad", "silence_duration_ms": args.silence}
     if args.threshold is not None:
         detection["threshold"] = args.threshold
@@ -399,6 +410,7 @@ def session_update(args, ring=None, camera=False):
         "voice": args.voice,
         "instructions": instructions(args, ring.volume if ring else None, ring.battery if ring else None, camera),
         "turn_detection": detection,
+        **({"resumption": {"enabled": True}} if resumption else {}),  # xAI keeps the conversation for the next call
         "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE},
                             "transcription": {"model": "grok-transcribe"}},
                   "output": {"format": {"type": "audio/pcm", "rate": args.out_rate}}},
@@ -408,8 +420,27 @@ def session_update(args, ring=None, camera=False):
 
 
 class Conversation:
-    def __init__(self, args, ring=None, wait_mic=False):
+    def __init__(self, args, ring=None, wait_mic=False, sessions=None, how="cli"):
+        """`sessions`: the process's Sessions (src/sessions.py), None for a conversation nothing is kept of;
+        `how`: what started the call, a code of sessions.HOW."""
         self.args = args
+        self.record = sessions.call(how) if sessions else None  # this call in its session
+        self.conversation_id = None  # xAI's id of the conversation: what a dropped socket is opened into again
+        self.replayed = 0  # items of history xAI replayed at the last connection
+        self.ws = None
+        self.lost = asyncio.Event()  # the socket ended and the conversation did not
+        self.linked = asyncio.Event()  # a socket is open and xAI has taken the settings: what must reach it waits
+        self.linked_at = 0.0  # when the socket in use was opened
+        self.attempts = 0  # to open the session again, since a socket last held for STABLE_S
+        self.lost_why = ""
+        # An answer goes on record when it has been played or was talked over, not when its text has come: xAI
+        # sends an answer many times faster than it sounds, so a cut answer has usually come in full already.
+        self.texts = {}  # item id → the text of the answer so far: all there is of one xAI cancels half way
+        self.final = {}  # item id → the whole text of an answer that is still being played
+        self.on_record = set()  # item ids of the answers put on record as said in full
+        self.cut = set()  # item ids of the answers put on record as talked over
+        self.heard = set()  # (item id, text) of the user's turns already put on record
+        self.was_playing = False
         self.ring = ring
         self.wait_mic = wait_mic  # the microphone is opened by open_mic(), not at once
         self.mic_lock = threading.Lock()
@@ -418,6 +449,7 @@ class Conversation:
         self.frames = asyncio.Queue()
         self.over = asyncio.Event()
         self.why = "ended"
+        self.why_code = "error"  # a code of sessions.WHY
         self.items = {}  # item id → [s received, content index]: the answer being spoken
         self.user_talking = False
         self.speech_count = 0  # how many times the user has started to speak: a goodbye holds for one count only
@@ -458,10 +490,17 @@ class Conversation:
             self.mode = mode
             self.ring.set_mode(mode)
 
-    def end(self, why):
+    def end(self, why, code="error"):
         if not self.over.is_set():
-            self.why = why
+            self.why, self.why_code = why, code
             self.over.set()
+
+    def drop(self, why):
+        """The socket ended. run() opens another into the same conversation when xAI keeps one."""
+        if not self.over.is_set():
+            self.lost_why = why
+            self.linked.clear()
+            self.lost.set()
 
     def in_thread(self, fn, *args):
         """fn(*args) in a daemon thread of its own, as an awaitable. Unlike the loop's executor, a call still waiting
@@ -500,36 +539,104 @@ class Conversation:
         task.cancel()
         return OVER
 
-    async def run(self):
+    async def connect(self):
+        """Opens xAI's session — into the session's earlier conversation, or into this one after a drop — and waits
+        until it has taken the settings. The socket, or OVER when the conversation was ended meanwhile."""
         import websockets
         args = self.args
+        first = self.ws is None
         t0 = time.monotonic()
-        if not self.wait_mic:
-            self.open_mic()
         # every step of the startup gives way to a hang-up: on a slow network they take seconds
         secret = await self.unless_over(self.in_thread(xai_auth.client_secret, args.auth))
         if secret is OVER:
-            return log(f"[LIVE] conversation over before the session was opened: {self.why}")
+            return OVER
         log(f"[LIVE] client secret by {secret['how']} in {(time.monotonic() - t0) * 1000:.0f} ms")
         t0 = time.monotonic()
+        resume = self.conversation_id or (self.record.resume_id if self.record else None)
+        url = secret["url"] + (f"&conversation_id={urllib.parse.quote(str(resume), safe='')}" if resume else "")
         ws = await self.unless_over(websockets.connect(
-            secret["url"], subprotocols=[f"xai-client-secret.{secret['token']}"], max_size=1 << 23,
+            url, subprotocols=[f"xai-client-secret.{secret['token']}"], max_size=1 << 23,
             ping_interval=None, open_timeout=CONNECT_WAIT, close_timeout=1))
         if ws is OVER:
-            return log(f"[LIVE] conversation over before the session was opened: {self.why}")
+            return OVER
         try:
-            if self.ring and self.ring.volume is None:
+            if first and self.ring and self.ring.volume is None:
                 await asyncio.sleep(0.3)  # the knob says the volume as soon as it is connected
-            if self.camera:
+            if first and self.camera:
                 self.camera.start()  # its first frame takes about three seconds: it is ready before anybody asks
-            await ws.send(json.dumps(session_update(args, self.ring, bool(self.camera))))
-            if await self.unless_over(self.configured(ws)) is OVER:
-                return log(f"[LIVE] conversation over before the session was ready: {self.why}")
-            log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
-                f"{args.out_rate} Hz, {args.silence} ms of silence ends a turn, echo canceller {args.aec}"
-                + (f" (delay {self.aec_delay} ms, tail {args.aec_tail} ms)" if args.aec == "on" else "")
-                + (f", microphone {args.mic_gain:+g} dB" if args.mic_gain else "")
-                + (f", {args.duck:g} dB while talking" if args.duck else ""))
+            await ws.send(json.dumps(session_update(args, self.ring, bool(self.camera), bool(self.record))))
+            got = await self.unless_over(self.configured(ws))
+        except BaseException:
+            await ws.close()
+            raise
+        if got is OVER:
+            await ws.close()
+            return OVER
+        conversation, self.replayed = got
+        words = ""
+        if self.record:
+            self.conversation_id = conversation
+            if first:
+                resumed = self.record.connected(conversation, self.replayed, model=secret["model"], voice=args.voice)
+                words = (f"; the session goes on, {self.replayed} items of its history replayed" if resumed else
+                         "; a new session" + (": xAI has forgotten the earlier one" if self.record.forgotten else ""))
+        self.ws = ws
+        self.linked_at = time.monotonic()
+        self.linked.set()
+        log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
+            f"{args.out_rate} Hz, {args.silence} ms of silence ends a turn, echo canceller {args.aec}"
+            + (f" (delay {self.aec_delay} ms, tail {args.aec_tail} ms)" if args.aec == "on" else "")
+            + (f", microphone {args.mic_gain:+g} dB" if args.mic_gain else "")
+            + (f", {args.duck:g} dB while talking" if args.duck else "") + words)
+        return ws
+
+    async def reconnect(self):
+        """The socket dropped in the middle of the call: another one into the same conversation, which xAI keeps.
+        None when there is none to be had: the conversation is ended then."""
+        import websockets
+        why = self.lost_why
+        if not self.conversation_id:  # nothing is kept of this conversation: a new session would know none of it
+            return self.end(why, "dropped")
+        log(f"[LIVE] {why}: opening the session again")
+        self.settle()  # the answer that was coming ends where the socket did; what came of it is still played
+        self.user_talking, self.stopped_at, self.calls = False, None, {}
+        if time.monotonic() - self.linked_at >= STABLE_S:
+            self.attempts = 0
+        # A socket that opens and drops at once counts against the same attempts: otherwise a connection that
+        # keeps doing so would hold the call open for ever, each round putting the silence limit off again.
+        while self.attempts < RECONNECT_TRIES:
+            self.attempts += 1
+            self.active_at = time.monotonic()  # the silence limit does not run while there is no connection
+            if self.attempts > 1 and await self.unless_over(asyncio.sleep(self.attempts - 1)) is OVER:
+                return None
+            try:
+                ws = await self.connect()
+            except (XaiError, OSError, RuntimeError, asyncio.TimeoutError, websockets.WebSocketException) as e:
+                log(f"[LIVE] no session yet: {e!r}")
+                continue
+            if ws is OVER:
+                return None
+            stale = []
+            while self.frames.qsize() > KEPT_FRAMES:
+                stale.append(self.frames.get_nowait())
+            if None in stale:
+                self.frames.put_nowait(None)  # the audio loop failed meanwhile: send_audio() ends the conversation
+            log(f"[LIVE] the session is open again, {self.replayed} items of its history replayed"
+                + (f"; {len(stale) * FRAME / RATE:.1f} s of stale microphone dropped" if stale else ""))
+            if self.record and not self.record.reconnected(why, self.replayed):
+                log("[LIVE] xAI came back without the conversation's history: a new session from here")
+            self.active_at = time.monotonic()
+            return ws
+        return self.end(f"{why}; {RECONNECT_TRIES} attempts gave no session that lasts", "dropped")
+
+    async def run(self):
+        args = self.args
+        if not self.wait_mic:
+            self.open_mic()
+        ws = await self.connect()
+        if ws is OVER:
+            return log(f"[LIVE] conversation over before the session was ready: {self.why}")
+        try:
             kept = self.frames.qsize() * FRAME / RATE
             if kept > 0.2:
                 log(f"[LIVE] sending {kept:.1f} s the microphone heard meanwhile, then live")
@@ -539,31 +646,52 @@ class Conversation:
                 await ws.send(json.dumps({"type": "conversation.item.create", "item": {
                     "type": "message", "role": "user", "content": [{"type": "input_text", "text": args.greet}]}}))
                 await ws.send(json.dumps({"type": "response.create"}))
-            tasks = [asyncio.create_task(self.send_audio(ws)), asyncio.create_task(self.listen(ws)),
-                     asyncio.create_task(self.watch())]
+            watch = asyncio.create_task(self.watch())
             try:
-                await self.over.wait()
+                while ws:
+                    self.lost.clear()
+                    link = [asyncio.create_task(self.send_audio(ws)), asyncio.create_task(self.listen(ws))]
+                    ends = [asyncio.ensure_future(self.over.wait()), asyncio.ensure_future(self.lost.wait())]
+                    try:
+                        await asyncio.wait(ends, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for task in ends + link:
+                            task.cancel()
+                        await asyncio.gather(*ends, *link, return_exceptions=True)
+                    if self.over.is_set():
+                        break
+                    await ws.close()
+                    ws = await self.reconnect()
             finally:
-                tasks += self.tasks  # tool calls under way: their threads go on alone, nothing waits for them
+                tasks = [watch, *self.tasks]  # tool calls under way: their threads go on alone, nothing waits for them
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            await ws.close()
+            if self.ws:
+                await self.ws.close()
         log(f"[LIVE] conversation over: {self.why}")
 
     async def configured(self, ws):
+        """Waits until xAI has taken the session's settings: (the conversation's id, how many items of its history
+        xAI replayed). The history comes before the settings are confirmed, and only then."""
+        conversation, replayed = None, 0
         deadline = time.monotonic() + SETUP_WAIT
         while (left := deadline - time.monotonic()) > 0:
             event = json.loads(await asyncio.wait_for(ws.recv(), left))
-            if event.get("type") == "error":
+            kind = event.get("type")
+            if kind == "error":
                 raise RuntimeError("xAI refused the session: "
                                    + json.dumps(event.get("error") or event, ensure_ascii=False)[:300])
-            if event.get("type") == "session.updated":
+            if kind == "conversation.created":
+                conversation = (event.get("conversation") or {}).get("id")
+            elif kind in ("conversation.item.added", "conversation.item.created"):
+                replayed += 1
+            elif kind == "session.updated":
                 session = event.get("session") or {}
                 log(f"[LIVE] xAI → session.updated: model {session.get('model')}, voice {session.get('voice')}, "
                     f"turn detection {json.dumps(session.get('turn_detection'))}")
-                return
+                return conversation, replayed
         raise RuntimeError(f"xAI did not take the session's settings within {SETUP_WAIT:g} s")
 
     async def send_audio(self, ws):
@@ -574,8 +702,11 @@ class Conversation:
                 return self.end(f"audio failed: {self.duplex.failed}")
             batch.append(pcm)
             if len(batch) >= UP_FRAMES:
-                await ws.send(json.dumps({"type": "input_audio_buffer.append",
-                                          "audio": base64.b64encode(b"".join(batch)).decode("ascii")}))
+                try:
+                    await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                              "audio": base64.b64encode(b"".join(batch)).decode("ascii")}))
+                except Exception as e:  # noqa: BLE001 - websockets' closing errors
+                    return self.drop(f"the socket ended: {e!r}")
                 batch = []
 
     async def watch(self):
@@ -587,6 +718,11 @@ class Conversation:
             now = time.monotonic()
             if playing or self.user_talking:
                 self.active_at = now
+            if not playing:
+                self.said()
+            if self.was_playing and not playing and self.record:
+                self.record.touch()  # the pause that ends the session counts from the end of what was said
+            self.was_playing = playing
             self.set_mode("speak" if playing else "listen")
             if now - last >= METER:
                 last = now
@@ -603,10 +739,10 @@ class Conversation:
                     confirmed = bool(self.ring) and await self.in_thread(self.ring.set_awake, False)
                     log("[LIVE] the knob switched the microphone off" if confirmed
                         else "[LIVE] the knob did not confirm the microphone switch: it is asked again when it is back")
-                    return self.end("the model switched the microphone off (mute_microphone)")
-                return self.end("the model ended it (end_conversation)")
+                    return self.end("the model switched the microphone off (mute_microphone)", "muted")
+                return self.end("the model ended it (end_conversation)", "goodbye")
             if self.args.idle and now - self.active_at > self.args.idle:
-                return self.end(f"{self.args.idle:g} s of silence")
+                return self.end(f"{self.args.idle:g} s of silence", "silence")
 
     async def listen(self, ws):
         try:
@@ -617,9 +753,9 @@ class Conversation:
                     handler(self, event, ws)
                 elif self.args.verbose and event.get("type") != "ping":
                     log(f"[LIVE] xAI → {event.get('type')}")
-        except Exception as e:  # noqa: BLE001 - websockets' closing errors: the conversation ends with the reason
-            return self.end(f"the socket ended: {e!r}")
-        self.end("xAI closed the session")
+        except Exception as e:  # noqa: BLE001 - websockets' closing errors
+            return self.drop(f"the socket ended: {e!r}")
+        self.drop("xAI closed the session")
 
     # ------------------------------------------------------------ events
 
@@ -643,7 +779,46 @@ class Conversation:
                     self.post(ws, {"type": "conversation.item.truncate", "item_id": item, "content_index": index,
                                    "audio_end_ms": int(heard * 1000)})
                     log(f"[LIVE] interrupted: {heard:.1f} of {received:.1f} s of the answer heard")
+                    self.cut_short(item, heard, received)
             self.items.clear()
+
+    def said(self):
+        """Puts on record the answers whose whole text has come: they were played to the end, or what goes on
+        record next comes after them."""
+        for item in list(self.final):
+            self.on_record.add(item)
+            if self.record:
+                self.record.assistant(self.final.pop(item))
+        self.final.clear()
+
+    def cut_short(self, item, heard=None, received=None):
+        """Puts on record that the answer `item` was talked over when `heard` of its `received` s had been played:
+        with its text — all that has come of it; only a note when it is on record already."""
+        text = self.final.pop(item, None) or " ".join(self.texts.get(item, "").split())
+        self.texts.pop(item, None)
+        if item in self.cut:
+            return
+        self.cut.add(item)
+        if item in self.on_record:
+            if self.record and heard is not None:
+                self.record.cut(heard, received)
+        elif text:
+            log("[LIVE] the answer goes on record as cut short"
+                + (f": {heard:.1f} of {received:.1f} s heard" if heard is not None and received else ""))
+            if self.record:
+                self.record.assistant(text, interrupted=True, heard_s=heard, of_s=received)
+
+    def settle(self, left=0.0):
+        """Puts on record the answers under way when the call or the socket ended with `left` s not played."""
+        received = sum(got for got, _ in self.items.values())
+        heard = max(0.0, received - left)
+        if left > 0.3 and received:
+            for item in list(self.items):
+                self.cut_short(item, heard, received)
+        for item in list(self.texts):  # xAI was still sending it
+            self.cut_short(item, heard if received else None, received or None)
+        self.said()  # the rest was played to the end
+        self.items.clear()
 
     def on_speech_stopped(self, event, ws):
         self.user_talking = False
@@ -654,12 +829,23 @@ class Conversation:
         if event.get("status") == "in_progress":
             return
         text = str(event.get("transcript") or "").strip()
-        if text:
+        turn = (event.get("item_id"), text)
+        if text and turn not in self.heard:
+            self.heard.add(turn)
             print(f"\n    you:  {text}\n", flush=True)
+            self.said()
+            if self.record:
+                self.record.user(text)
 
     def on_response_created(self, event, ws):
         self.items.clear()
         self.calls = {}
+        self.cut.clear()
+
+    def on_text(self, event, ws):
+        item = event.get("item_id")
+        if item not in self.cut:
+            self.texts[item] = self.texts.get(item, "") + str(event.get("delta") or "")
 
     def on_item_done(self, event, ws):
         item = event.get("item") or {}
@@ -679,9 +865,13 @@ class Conversation:
         self.duplex.feed(pcm)
 
     def on_said(self, event, ws):
-        text = str(event.get("transcript") or "").strip()
+        item = event.get("item_id")
+        text = str(event.get("transcript") or "").strip() or self.texts.get(item, "").strip()
+        self.texts.pop(item, None)
         if text:
             print(f"\n    live: {text}\n", flush=True)
+            if item not in self.cut:
+                self.final[item] = text  # on record when it has been played: said()
 
     def on_response_done(self, event, ws):
         response = event.get("response") or {}
@@ -689,6 +879,8 @@ class Conversation:
         status = response.get("status")
         log(f"[LIVE] xAI → response {status}"
             + (f", {usage['output_audio_seconds']:.1f} s of speech" if usage.get("output_audio_seconds") else ""))
+        for item in list(self.texts):  # answers that got no final text: the user talked over them
+            self.cut_short(item)
         for item in response.get("output") or []:
             if isinstance(item, dict) and item.get("type") == "function_call" and item.get("call_id"):
                 self.calls.setdefault(item["call_id"], item)
@@ -713,6 +905,10 @@ class Conversation:
             arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
+        kept = {}  # "photo": where the session keeps the frame `look` sent
+        self.said()  # what the model said before the call comes before it
+        if self.record:
+            self.record.tool_call(name, arguments, call.get("call_id"))
         if name in ("end_conversation", "mute_microphone"):
             stale = self.speech_count != speech_count  # the user went on before this task got its turn
             output = {"ok": not stale, **({"note": "the user went on speaking"} if stale else {})}
@@ -728,18 +924,32 @@ class Conversation:
             output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")
         elif name == "look":
-            output = await self.in_thread(self.look, arguments)
+            output = await self.in_thread(self.look, arguments, kept)
             log(f"[LIVE] look → {json.dumps(output, ensure_ascii=False)[:300]}")
         else:
             output = {"error": f"no such tool: {name}"}
-        await ws.send(json.dumps({"type": "conversation.item.create",
-                                  "item": {"type": "function_call_output", "call_id": call["call_id"],
-                                           "output": json.dumps(output)}}))
-        if not self.end_after_answer and not stale:  # after a goodbye nothing more is said; xAI answers new speech itself
-            await ws.send(json.dumps({"type": "response.create"}))
+        if self.record:
+            self.record.tool_result(name, output, call.get("call_id"), photo=kept.get("photo"))
+        for _ in range(2):
+            # Not the socket the call came by: that one may have dropped, and while another is being opened the
+            # answer waits for it. xAI takes the answer to a call of before the drop: the conversation is the same.
+            await self.linked.wait()
+            ws = self.ws
+            try:
+                await ws.send(json.dumps({"type": "conversation.item.create",
+                                          "item": {"type": "function_call_output", "call_id": call["call_id"],
+                                                   "output": json.dumps(output)}}))
+                if not self.end_after_answer and not stale:  # after a goodbye nothing more is said
+                    await ws.send(json.dumps({"type": "response.create"}))  # xAI answers new speech itself
+                return
+            except Exception as e:  # noqa: BLE001 - websockets' closing errors
+                log(f"[LIVE] the answer of {name} did not reach xAI: {e!r}")
+                if ws is self.ws:
+                    self.drop(f"the socket ended: {e!r}")  # listen() may not have seen it yet
 
-    def look(self, arguments):
-        """A frame of the camera and what the vision model answers about it."""
+    def look(self, arguments, kept=None):
+        """A frame of the camera and what the vision model answers about it. The frame goes to the session's folder;
+        `kept["photo"]` says where."""
         if self.camera is None:
             return {"error": "the camera is not available right now"}
         question = str(arguments.get("question") or "").strip() or "Опиши, что видно на кадре."
@@ -751,6 +961,8 @@ class Conversation:
         t1 = time.monotonic()
         if self.args.keep_photo:
             pathlib.Path(self.args.keep_photo).write_bytes(photo)
+        if self.record and kept is not None:
+            kept["photo"] = self.record.photo(photo, "look")
         body = {"model": env("RASPIDR_VISION_MODEL", VISION_MODEL), "temperature": 0.2, "max_tokens": 300,
                 "messages": [{"role": "system", "content": VISION_PROMPT},
                              {"role": "user", "content": [
@@ -803,6 +1015,8 @@ class Conversation:
         "response.created": on_response_created,
         "response.output_audio.delta": on_audio,
         "response.audio.delta": on_audio,
+        "response.output_audio_transcript.delta": on_text,
+        "response.audio_transcript.delta": on_text,
         "response.output_audio_transcript.done": on_said,
         "response.audio_transcript.done": on_said,
         "response.output_item.done": on_item_done,
@@ -811,6 +1025,9 @@ class Conversation:
     }
 
     def close(self):
+        if self.record:
+            self.settle(self.duplex.queued())  # a hang-up in the middle of an answer
+            self.record.end(self.why_code, self.why)
         self.duplex.close()
         if self.camera:
             self.camera.close()
@@ -830,11 +1047,11 @@ class Conversation:
 class Call:
     """A conversation in a thread of its own, for the assistant. `ring` is the assistant's KnobLink."""
 
-    def __init__(self, ring=None, wait_mic=False, **settings):
+    def __init__(self, ring=None, wait_mic=False, sessions=None, how="", **settings):
         self.args = parser().parse_args([])
         for key, value in settings.items():
             setattr(self.args, key, value)
-        self.ring, self.wait_mic = ring, wait_mic
+        self.ring, self.wait_mic, self.sessions, self.how = ring, wait_mic, sessions, how
         self.conversation = self.loop = self.error = None
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -857,7 +1074,8 @@ class Call:
 
     async def _main(self):
         self.loop = asyncio.get_running_loop()
-        self.conversation = Conversation(self.args, self.ring, wait_mic=self.wait_mic)
+        self.conversation = Conversation(self.args, self.ring, wait_mic=self.wait_mic, sessions=self.sessions,
+                                         how=self.how)
         self.ready.set()
         try:
             await self.conversation.run()
@@ -869,11 +1087,12 @@ class Call:
         if self.conversation:
             self.conversation.open_mic()
 
-    def stop(self, why="stopped"):
+    def stop(self, why="stopped", code="stopped"):
+        """Ends the conversation: `why` for the log, `code` (of sessions.WHY) for the session's record."""
         self.ready.wait(3)
         if self.loop and self.conversation and self.thread.is_alive():
             try:
-                self.loop.call_soon_threadsafe(self.conversation.end, why)
+                self.loop.call_soon_threadsafe(self.conversation.end, why, code)
             except RuntimeError:  # the loop is already closed
                 pass
 
@@ -887,14 +1106,21 @@ async def converse(args):
         from controls import KnobLink
         ring = KnobLink()
         ring.log = lambda msg: None
-    conversation = Conversation(args, ring)
+    sessions = None
+    if args.sessions == "on":
+        from sessions import Sessions
+        sessions = Sessions.from_env()
+        sessions.clean()
+    conversation = Conversation(args, ring, sessions=sessions)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, conversation.end, "stopped")
+        loop.add_signal_handler(sig, conversation.end, "stopped", "stopped")
     try:
         await conversation.run()
     finally:
         conversation.close()
+        if sessions:
+            sessions.wait(5)
 
 
 def parser():
@@ -928,6 +1154,9 @@ def parser():
     parser.add_argument("--camera", choices=("on", "off"), default="on", help="the `look` tool: the camera runs "
                         "for the length of the conversation")
     parser.add_argument("--keep-photo", help="write every frame `look` takes to this file")
+    parser.add_argument("--sessions", choices=("on", "off"), default="on", help="the conversation is a call of a "
+                        "session (src/sessions.py): it goes on with the earlier one within the timeout and is kept in "
+                        "the archive; off — it starts from nothing and nothing is kept")
     parser.add_argument("--dump", help="write <name>-mic/-played/-clean.wav of the whole conversation")
     parser.add_argument("--verbose", action="store_true", help="log every event of xAI")
     return parser

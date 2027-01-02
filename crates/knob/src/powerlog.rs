@@ -3,8 +3,12 @@
 //! on purpose. The format is the one src/tools/powerlog.py writes, and its `report` reads this file as it is:
 //!
 //!     time,soc,volts,charging,cpu
+//!     2027-01-02T00:36:10,,,start,
 //!     2027-01-02T00:36:12,37.12,3.921,1,3.4
 //!
+//! A `start` row opens every run of the service: the rows after it don't continue the ones before (the speaker
+//! may have been off and charged in between, and without a clock chip its time may even step back), so `report`
+//! begins a new stretch there.
 //! `cpu` is the busy share of all cores since the previous row (since boot for the first one); `soc` and `volts`
 //! are empty when the gauge didn't answer. ~40 bytes a row is ~60 KB a day; past MAX_BYTES the file becomes
 //! `<name>.1` (replacing the one before), which keeps one to two months.
@@ -33,6 +37,11 @@ pub fn busy(prev: (u64, u64), now: (u64, u64)) -> f64 {
     100.0 * (1.0 - idle as f64 / total as f64)
 }
 
+/// The row that opens a run of the service.
+pub fn start_row(time: &str) -> String {
+    format!("{time},,,start,\n")
+}
+
 pub fn row(time: &str, reading: Option<(f64, f64)>, charging: bool, cpu: f64) -> String {
     let (soc, volts) = reading.map(|(soc, volts)| (format!("{soc:.2}"), format!("{volts:.3}"))).unwrap_or_default();
     format!("{time},{soc},{volts},{},{cpu:.1}\n", charging as u8)
@@ -41,20 +50,23 @@ pub fn row(time: &str, reading: Option<(f64, f64)>, charging: bool, cpu: f64) ->
 pub struct PowerLog {
     path: PathBuf,
     prev: (u64, u64),
+    started: bool,
     failed: bool,
 }
 
 impl PowerLog {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, prev: (0, 0), failed: false }
+        Self { path, prev: (0, 0), started: false, failed: false }
     }
 
     pub fn record(&mut self, reading: Option<(f64, f64)>, charging: bool) {
         let now = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| parse_cpu(&stat)).unwrap_or(self.prev);
-        let line = row(&log::timestamp(), reading, charging, busy(self.prev, now));
+        let time = log::timestamp();
+        let mut lines = if self.started { String::new() } else { start_row(&time) };
+        lines += &row(&time, reading, charging, busy(self.prev, now));
         self.prev = now;
-        match self.append(&line) {
-            Ok(()) => self.failed = false,
+        match self.append(&lines) {
+            Ok(()) => (self.started, self.failed) = (true, false),
             Err(e) if !self.failed => {
                 self.failed = true; // say it once, keep trying quietly
                 log!("[BAT] can't write the power log {}: {e}", self.path.display());
@@ -90,6 +102,8 @@ mod tests {
     fn rows_as_powerlog_py_writes_them() {
         assert_eq!(row("2027-01-02T00:36:12", Some((37.1234, 3.92149)), true, 3.44), "2027-01-02T00:36:12,37.12,3.921,1,3.4\n");
         assert_eq!(row("2027-01-02T00:37:12", None, false, 12.0), "2027-01-02T00:37:12,,,0,12.0\n");
+        assert_eq!(start_row("2027-01-02T00:36:10"), "2027-01-02T00:36:10,,,start,\n");
+        assert_eq!(start_row("t").matches(',').count(), HEADER.matches(',').count(), "as many columns as the header");
     }
 
     #[test]

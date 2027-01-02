@@ -6,9 +6,11 @@ Power draw of the speaker, estimated from how fast the UPS-Lite battery drains (
     .venv/bin/python src/tools/powerlog.py report [-o ~/power.csv] [--window 10]
 
 log:    every --every s appends time, charge %, cell volts, charger on/off and CPU busy % (of all 4 cores) to a CSV.
+        A row with `start` in the charger column opens every run: what follows doesn't continue what came before
+        (the speaker may have been off and charged in between).
         Not needed with the Rust knob (RASPIDR_KNOB=rust): it appends every battery reading, one a minute, to
         ~/.local/state/raspidr/power.csv in this same format — `report -o` that file.
-report: for every stretch on battery (charger off) — a linear fit of the charge over time → average watts,
+report: for every stretch on battery (charger off, within one run) — a linear fit of the charge over time → average watts,
         W ≈ %/h / 100 × 3.7 Wh (1000 mAh × 3.7 V nominal), and the same per --window minutes next to the CPU load,
         so quiet and busy stretches can be told apart. The gauge's charge is a model estimate: expect ±10–15%.
 """
@@ -58,6 +60,8 @@ def log(path, every):
         w = csv.writer(f)
         if new:
             w.writerow(["time", "soc", "volts", "charging", "cpu"])
+        w.writerow([dt.datetime.now().isoformat(timespec="seconds"), "", "", "start", ""])
+        f.flush()
         prev = cpu_times()
         while True:
             time.sleep(every)
@@ -84,11 +88,13 @@ def report(path, window):
     rows = []
     with open(path) as f:
         for r in csv.DictReader(f):
-            if r["soc"]:
+            if r["charging"] == "start":
+                rows.append(None)  # a new run of the logger: the charge may have changed while nothing was logged
+            elif r["soc"]:
                 rows.append((dt.datetime.fromisoformat(r["time"]), float(r["soc"]), r["charging"] == "1", float(r["cpu"])))
     stretches, cur = [], []
     for r in rows:
-        if r[2]:  # charger on: ends a stretch
+        if r is None or r[2]:  # a new run or the charger on: ends a stretch
             if cur:
                 stretches.append(cur)
             cur = []

@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 
-from xai_auth import env
+from xai_auth import env, store_file
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OPEN_WAIT = 30.0  # s Grok has for every step of opening its session
@@ -151,7 +151,7 @@ def confinement(mode, folder, home=None):
     for path in ([home] if mode == "home" else [pathlib.Path(folder), home / ".grok"]):
         cmd += ["--bind", str(path), str(path)]
     # hidden after the binds: what is mounted later covers what was mounted before
-    for path in (home / ".ssh", home / ".gnupg", ROOT / ".env", home / ".local/state/raspidr/xai.json"):
+    for path in (home / ".ssh", home / ".gnupg", ROOT / ".env", store_file()):  # store_file(): the sign-in to xAI
         if path.is_dir():
             cmd += ["--tmpfs", str(path)]
         elif path.exists():

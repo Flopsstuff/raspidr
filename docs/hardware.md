@@ -177,9 +177,9 @@ Connected to the CSI connector (22-pin, the narrow end of the 15 → 22 pin ribb
 - **64 MP doesn't fit next to the assistant**: the raw frame (~77 MB) and the processed one (~92 MB) must both be
   contiguous in the 256 MB CMA pool. With the assistant running the allocation fails; with it stopped it works
   sometimes (once at the first try, once at the fourth). 48 MP and 16 MP always work. Per pixel 64 MP is no sharper
-  than 48 MP in room light; 16 MP is softer but cleaner. The project uses 16 MP stills and 1156×868 frames for `look`.
-- During a live call `src/camera.py` keeps `rpicam-vid` running (MJPEG, 2 frames/s, into `/dev/shm`), which costs
-  about 8 % of one core; a single `rpicam-still` would take 4 s per picture.
+  than 48 MP in room light; 16 MP is softer but cleaner. The project uses 16 MP stills and 1156×868 frames.
+- `src/camera.py` keeps `rpicam-vid` running (MJPEG, 2 frames/s, into `/dev/shm`), which costs about 8 % of one
+  core; a single `rpicam-still` would take 4 s per picture. The live mode does not start it at the moment.
 
 ## UPS-Lite battery (CW2015)
 

@@ -25,16 +25,18 @@ is told how much of its answer was heard (conversation.item.truncate).
     python src/live.py --aec off       no echo cancellation (headphones, or to hear what it does)
 
 The model's tools: `end_conversation`, `set_volume` and `mute_microphone` (the knob service owns the volume and
-the wake word switch) and `look`. The voice model
-does not see images (xAI drops an image item), so `look` takes a frame from the camera (src/camera.py) and asks a
-Grok model that does, over the API key (XAI_API_KEY; RASPIDR_VISION_MODEL), what the voice model wants to know; the
-answer comes back to it as text.
+the wake word switch), and three for its partner, the text agent (src/agent.py: Grok Build, at work on the speaker
+for the length of the call): `call_agent` hands it a task, `steer_agent` corrects the task under way, `control_agent`
+asks what it is doing or stops it. The agent's session goes with the conversation: a call that goes on with an
+earlier conversation opens the agent into the session it had then. An answer that comes within a few seconds goes
+back as the tool call's own; a later one is told to the voice model as a message, once nobody is speaking, and it
+says it aloud. While the agent works the call is not ended for silence.
 
 The ring and the button belong to the knob service (src/knob.py); this only asks it for the ring's mode.
 
 A conversation is one call of a session (src/sessions.py): within the session's timeout the next call is opened
 into the same xAI conversation (`&conversation_id=` and `resumption` in the settings), so the model remembers what was
-said before, and the turns, the tool calls and the frames of `look` go to the session's folder of the archive. xAI
+said before, and the turns, the tool calls and the agent's answers go to the session's folder of the archive. xAI
 keeps nothing of an answer the user talked over and sends no final text for it, so the text of every answer is put
 together here from its pieces. When the socket drops in the middle of a call it is opened again into the same
 conversation: the audio loop goes on meanwhile.
@@ -58,14 +60,13 @@ import sys
 import termios
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
 
 import numpy as np
 
 import xai_auth
+from agent import Agent, one_line
 from xai_auth import XaiError, env
 
 RATE = 16000
@@ -94,20 +95,24 @@ PROMPT = (
     "включить тебя обратно можно долгим нажатием на ручку колонки, и в том же ответе вызови mute_microphone: после "
     "этого ты не услышишь даже своего имени."
 )
-PROMPT_CAMERA = (
-    " У тебя есть камера, она смотрит на то, что перед колонкой. Когда просят посмотреть, что-то показывают, "
-    "спрашивают, что ты видишь, или просят прочитать надпись — скажи пару слов вроде «сейчас посмотрю» и вызови "
-    "look с вопросом, на который нужен ответ. Отвечай только по тому, что вернул look, и не выдумывай того, чего "
-    "там нет. Без look ты ничего не видишь."
+PROMPT_AGENT = (
+    " У тебя есть напарник — агент: он работает на самой колонке и умеет то, чего не умеешь ты: искать и читать в "
+    "интернете, считать, писать и запускать программы, работать с файлами, смотреть, что происходит на колонке. "
+    "Когда просят о чём-то таком или о деле, на которое нужно время, — скажи пару слов вроде «сейчас поручу» и "
+    "вызови call_agent с задачей. Агент не слышит разговора: опиши задачу полностью, со всем, что ему нужно знать. "
+    "Быстрый ответ придёт сразу как результат вызова. Если агент ещё работает — разговаривай дальше: его ответ "
+    "придёт позже отдельным сообщением в квадратных скобках, оно от агента, а не от собеседника; перескажи его "
+    "коротко, своими словами. Если собеседник уточняет или меняет задачу, пока агент работает, — вызови "
+    "steer_agent с поправкой. Если спрашивают, чем занят агент, или просят его остановить — вызови control_agent. "
+    "Говори только то, что агент действительно вернул, и не выдумывай за него."
 )
 OVER = object()  # what unless_over() gives when the conversation ended first
-VISION_MODEL = "grok-4.20-non-reasoning"
-VISION_WAIT = 40.0  # s the vision model has for its answer
-VISION_PROMPT = (
-    "Ты — зрение голосового ассистента умной колонки. Тебе дают кадр с её камеры и вопрос. Ответь на вопрос по "
-    "тому, что действительно видно на кадре: коротко, одной-тремя фразами, обычным разговорным текстом без "
-    "списков и разметки, на языке вопроса. Если того, о чём спрашивают, на кадре нет или не разобрать — так и скажи."
-)
+AGENT_WAIT = 8.0  # s a tool call waits for the agent's answer before it says "working" and the answer comes later
+AGENT_QUIET = 0.7  # s nobody has spoken for before a late answer of the agent's is told to the voice model
+AGENT_NEWS = ("[Сообщение от агента, а не от собеседника. Задача была: «{task}». Агент закончил, его ответ: "
+              "«{answer}». Перескажи это собеседнику коротко, своими словами.]")
+AGENT_FAILED = ("[Сообщение от агента, а не от собеседника. Задача была: «{task}». Агент с ней не справился: "
+                "{error}. Скажи об этом собеседнику коротко.]")
 
 END_TOOL = {
     "type": "function", "name": "end_conversation",
@@ -135,15 +140,34 @@ MUTE_TOOL = {
                    "turn as one short phrase that says how to switch it back on. It also ends the conversation.",
     "parameters": {"type": "object", "properties": {}, "required": []},
 }
-LOOK_TOOL = {
-    "type": "function", "name": "look",
-    "description": "Looks through the speaker's camera: takes a frame of what is in front of the speaker right now "
-                   "and returns what a vision model answers about it. It takes a few seconds, so say a few words "
-                   "before calling it. Every call is a new frame.",
+CALL_AGENT_TOOL = {
+    "type": "function", "name": "call_agent",
+    "description": "Hands a task to your partner, the text agent that works on this speaker: it can search and read "
+                   "the web, compute, write and run programs, work with files. It does not hear the conversation, "
+                   "so put everything it needs into the task. Say a few words before calling it. A quick answer "
+                   "comes back as this call's result; when the result says `working`, go on talking: the answer "
+                   "will come later as a message from the agent. A task given while another runs waits for it.",
     "parameters": {"type": "object", "properties": {
-        "question": {"type": "string", "description": "what to find out from the frame, in the user's language, "
-                                                      "e.g. «Что у человека в руке?» or «Опиши, что видно»"}},
-        "required": ["question"]},
+        "task": {"type": "string", "description": "the whole task, in full sentences, in the user's language"}},
+        "required": ["task"]},
+}
+STEER_AGENT_TOOL = {
+    "type": "function", "name": "steer_agent",
+    "description": "Corrects the task the agent is working on: what it is doing is interrupted and it goes on with "
+                   "the same task, taking the correction into account. Call it when the user refines or changes "
+                   "what they asked for while the agent is still at it. The result comes as with call_agent.",
+    "parameters": {"type": "object", "properties": {
+        "message": {"type": "string", "description": "the correction, in full sentences"}},
+        "required": ["message"]},
+}
+CONTROL_AGENT_TOOL = {
+    "type": "function", "name": "control_agent",
+    "description": "Asks about the agent or stops it. `status` tells what it is doing right now (the task, for "
+                   "how long, its latest step) and how its last task ended; `stop` interrupts the task under way "
+                   "and drops the ones that wait.",
+    "parameters": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["status", "stop"]}},
+        "required": ["action"]},
 }
 WARMUP = 1.5  # s of the first answer during which xAI gets silence: the echo canceller has not learned the room yet
 
@@ -384,13 +408,13 @@ def percent(volume):
     return round((level - 1) * 100 / max(1, levels - 1))
 
 
-def instructions(args, volume=None, battery=None, camera=False):
+def instructions(args, volume=None, battery=None, agent=False):
     """The prompt + what the speaker knows right now: the date and time, its volume and its battery (percent or
     None when the gauge does not answer, charging) from the knob service."""
     now = datetime.now().astimezone()
     text = pathlib.Path(args.prompt).read_text().strip() if args.prompt else PROMPT
-    if camera:
-        text += PROMPT_CAMERA
+    if agent:
+        text += PROMPT_AGENT
     text += f" Сейчас {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y}, {now:%H:%M} ({now:%Z})."
     if volume:
         text += f" Громкость колонки сейчас {percent(volume)} процентов."
@@ -402,19 +426,20 @@ def instructions(args, volume=None, battery=None, camera=False):
     return text
 
 
-def session_update(args, ring=None, camera=False, resumption=False):
+def session_update(args, ring=None, agent=False, resumption=False):
     detection = {"type": "server_vad", "silence_duration_ms": args.silence}
     if args.threshold is not None:
         detection["threshold"] = args.threshold
     return {"type": "session.update", "session": {
         "voice": args.voice,
-        "instructions": instructions(args, ring.volume if ring else None, ring.battery if ring else None, camera),
+        "instructions": instructions(args, ring.volume if ring else None, ring.battery if ring else None, agent),
         "turn_detection": detection,
         **({"resumption": {"enabled": True}} if resumption else {}),  # xAI keeps the conversation for the next call
         "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE},
                             "transcription": {"model": "grok-transcribe"}},
                   "output": {"format": {"type": "audio/pcm", "rate": args.out_rate}}},
-        "tools": [END_TOOL] + ([VOLUME_TOOL, MUTE_TOOL] if ring else []) + ([LOOK_TOOL] if camera else [])
+        "tools": [END_TOOL] + ([VOLUME_TOOL, MUTE_TOOL] if ring else [])
+        + ([CALL_AGENT_TOOL, STEER_AGENT_TOOL, CONTROL_AGENT_TOOL] if agent else [])
         + ([{"type": "web_search"}] if args.web_search else []),
     }}
 
@@ -458,13 +483,15 @@ class Conversation:
         self.mode = None
         self.calls = {}  # call id → the function call of the response under way
         self.tasks = set()  # tool calls being carried out
-        self.camera = None
-        if args.camera == "on":
-            from camera import Camera
-            if Camera.available() and env("XAI_API_KEY").strip():
-                self.camera = Camera()
+        self.responding = False  # xAI is making an answer: another cannot be asked for meanwhile
+        self.agent = None  # the text agent (src/agent.py), for this call
+        self.news = []  # the agent's tasks that ended after their tool call had answered "working": to be told
+        if args.agent == "on":
+            agent = Agent.from_env(on_done=self.agent_done)
+            if agent.available():
+                self.agent = agent
             else:
-                log("[LIVE] no camera for this conversation: rpicam-vid or XAI_API_KEY is missing")
+                log("[LIVE] no agent for this conversation: Grok is not installed")
         self.end_after_answer = False  # the model said goodbye: the conversation ends when that has been played
         self.mute_after_answer = False  # …and then the knob switches the microphone and the wake word off
         delay = args.aec_delay if args.aec_delay is not None else max(0, load_state().get("delay_ms", 0) - 20)
@@ -562,9 +589,9 @@ class Conversation:
         try:
             if first and self.ring and self.ring.volume is None:
                 await asyncio.sleep(0.3)  # the knob says the volume as soon as it is connected
-            if first and self.camera:
-                self.camera.start()  # its first frame takes about three seconds: it is ready before anybody asks
-            await ws.send(json.dumps(session_update(args, self.ring, bool(self.camera), bool(self.record))))
+            if first and self.agent:
+                self.in_thread(self.warm_agent)  # Grok starts while xAI takes the settings
+            await ws.send(json.dumps(session_update(args, self.ring, bool(self.agent), bool(self.record))))
             got = await self.unless_over(self.configured(ws))
         except BaseException:
             await ws.close()
@@ -580,7 +607,12 @@ class Conversation:
                 resumed = self.record.connected(conversation, self.replayed, model=secret["model"], voice=args.voice)
                 words = (f"; the session goes on, {self.replayed} items of its history replayed" if resumed else
                          "; a new session" + (": xAI has forgotten the earlier one" if self.record.forgotten else ""))
+        if first and self.agent:  # now it is known whether the conversation goes on: so does the agent's session
+            task = asyncio.create_task(self.open_agent(self.record.agent_id if self.record else None))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
         self.ws = ws
+        self.responding = False
         self.linked_at = time.monotonic()
         self.linked.set()
         log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
@@ -741,6 +773,12 @@ class Conversation:
                         else "[LIVE] the knob did not confirm the microphone switch: it is asked again when it is back")
                     return self.end("the model switched the microphone off (mute_microphone)", "muted")
                 return self.end("the model ended it (end_conversation)", "goodbye")
+            if (self.news and not playing and not self.user_talking and not self.responding
+                    and not self.end_after_answer and self.linked.is_set() and now - self.active_at >= AGENT_QUIET):
+                self.tell_news()
+                self.active_at = now
+            if self.agent and self.agent.busy():
+                self.active_at = max(self.active_at, now - max(0.0, self.args.idle - 5))  # it is being waited for
             if self.args.idle and now - self.active_at > self.args.idle:
                 return self.end(f"{self.args.idle:g} s of silence", "silence")
 
@@ -838,6 +876,7 @@ class Conversation:
                 self.record.user(text)
 
     def on_response_created(self, event, ws):
+        self.responding = True
         self.items.clear()
         self.calls = {}
         self.cut.clear()
@@ -874,6 +913,7 @@ class Conversation:
                 self.final[item] = text  # on record when it has been played: said()
 
     def on_response_done(self, event, ws):
+        self.responding = False
         response = event.get("response") or {}
         usage = event.get("usage") or response.get("usage") or {}
         status = response.get("status")
@@ -905,7 +945,6 @@ class Conversation:
             arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
-        kept = {}  # "photo": where the session keeps the frame `look` sent
         self.said()  # what the model said before the call comes before it
         if self.record:
             self.record.tool_call(name, arguments, call.get("call_id"))
@@ -923,13 +962,16 @@ class Conversation:
         elif name == "set_volume":
             output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")
-        elif name == "look":
-            output = await self.in_thread(self.look, arguments, kept)
-            log(f"[LIVE] look → {json.dumps(output, ensure_ascii=False)[:300]}")
+        elif name in ("call_agent", "steer_agent"):
+            output = await self.ask_agent(name, arguments)
+            log(f"[LIVE] {name} → {json.dumps(output, ensure_ascii=False)[:300]}")
+        elif name == "control_agent":
+            output = self.control_agent(arguments)
+            log(f"[LIVE] control_agent → {json.dumps(output, ensure_ascii=False)[:300]}")
         else:
             output = {"error": f"no such tool: {name}"}
         if self.record:
-            self.record.tool_result(name, output, call.get("call_id"), photo=kept.get("photo"))
+            self.record.tool_result(name, output, call.get("call_id"))
         for _ in range(2):
             # Not the socket the call came by: that one may have dropped, and while another is being opened the
             # answer waits for it. xAI takes the answer to a call of before the drop: the conversation is the same.
@@ -938,7 +980,7 @@ class Conversation:
             try:
                 await ws.send(json.dumps({"type": "conversation.item.create",
                                           "item": {"type": "function_call_output", "call_id": call["call_id"],
-                                                   "output": json.dumps(output)}}))
+                                                   "output": json.dumps(output, ensure_ascii=False)}}))
                 if not self.end_after_answer and not stale:  # after a goodbye nothing more is said
                     await ws.send(json.dumps({"type": "response.create"}))  # xAI answers new speech itself
                 return
@@ -947,42 +989,80 @@ class Conversation:
                 if ws is self.ws:
                     self.drop(f"the socket ended: {e!r}")  # listen() may not have seen it yet
 
-    def look(self, arguments, kept=None):
-        """A frame of the camera and what the vision model answers about it. The frame goes to the session's folder;
-        `kept["photo"]` says where."""
-        if self.camera is None:
-            return {"error": "the camera is not available right now"}
-        question = str(arguments.get("question") or "").strip() or "Опиши, что видно на кадре."
-        t0 = time.monotonic()
+    # ------------------------------------------------------------ the text agent
+
+    def warm_agent(self):
         try:
-            photo = self.camera.shot()
-        except RuntimeError as e:
-            return {"error": f"no photo: {e}"}
-        t1 = time.monotonic()
-        if self.args.keep_photo:
-            pathlib.Path(self.args.keep_photo).write_bytes(photo)
-        if self.record and kept is not None:
-            kept["photo"] = self.record.photo(photo, "look")
-        body = {"model": env("RASPIDR_VISION_MODEL", VISION_MODEL), "temperature": 0.2, "max_tokens": 300,
-                "messages": [{"role": "system", "content": VISION_PROMPT},
-                             {"role": "user", "content": [
-                                 {"type": "image_url", "image_url": {
-                                     "url": "data:image/jpeg;base64," + base64.b64encode(photo).decode("ascii"),
-                                     "detail": "high"}},
-                                 {"type": "text", "text": question}]}]}
-        req = urllib.request.Request(f"{xai_auth.API}/chat/completions", data=json.dumps(body).encode(), headers={
-            "Authorization": f"Bearer {env('XAI_API_KEY').strip()}", "Content-Type": "application/json",
-            "User-Agent": "raspidr"})
+            self.agent.start()
+        except Exception:  # noqa: BLE001 - open_agent() says why
+            pass
+
+    async def open_agent(self, resume):
+        """Opens the agent's session: the one this conversation had in its earlier calls, else a new one."""
+        agent = self.agent
         try:
-            with urllib.request.urlopen(req, timeout=VISION_WAIT) as resp:
-                answer = json.loads(resp.read())["choices"][0]["message"]["content"]
-        except urllib.error.HTTPError as e:
-            return {"error": f"the vision model refused: HTTP {e.code} {e.read().decode(errors='replace')[:200]}"}
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
-            return {"error": f"the vision model did not answer: {e!r}"}
-        log(f"[LIVE] look: a {len(photo) // 1024} KB frame in {t1 - t0:.1f} s, the answer in "
-            f"{time.monotonic() - t1:.1f} s: {question!r}")
-        return {"seen": str(answer).strip()}
+            session, _ = await self.in_thread(agent.open, resume)
+        except Exception as e:  # noqa: BLE001 - the conversation goes on without the agent
+            log(f"[LIVE] no agent for this conversation: {e}")
+            return threading.Thread(target=agent.close, daemon=True).start()  # a task that waits for it fails
+        if self.record:
+            self.record.set_agent(session)
+
+    async def ask_agent(self, name, arguments):
+        """A task (call_agent) or a correction (steer_agent) for the agent. Its answer when it comes within
+        AGENT_WAIT; else "working", and the answer is told to the voice model when it is there: tell_news()."""
+        text = str(arguments.get("task" if name == "call_agent" else "message") or "").strip()
+        if self.agent is None:
+            return {"error": "the agent is not available right now"}
+        if not text:
+            return {"error": "say what the agent is to do"}
+        task = self.agent.steer(text) if name == "steer_agent" else self.agent.ask(text)
+        await self.in_thread(task.done.wait, AGENT_WAIT)
+        if task.done.is_set():
+            task.reported = True
+            return task.report()
+        task.late = True
+        return {"status": "working", "note": "the agent is still at it: go on talking, its answer will come as a "
+                                             "message from the agent"}
+
+    def control_agent(self, arguments):
+        if self.agent is None:
+            return {"error": "the agent is not available right now"}
+        if str(arguments.get("action") or "status").strip().lower() == "stop":
+            return self.agent.stop()
+        return self.agent.status()
+
+    def agent_done(self, task):  # a thread of the agent's
+        try:
+            self.loop.call_soon_threadsafe(self.agent_news, task)
+        except RuntimeError:  # the loop is closed: the conversation is over
+            pass
+
+    def agent_news(self, task):
+        """A task of the agent's is over. One whose tool call is still waiting goes back as that call's answer;
+        one that was interrupted (a correction, a stop) has been answered for already."""
+        if task.late and not task.reported and task.state in ("done", "failed"):
+            self.news.append(task)
+
+    def tell_news(self):
+        """Tells the voice model what the agent answered after its tool call had returned, as a message of the
+        agent's, and asks it to say so. watch() calls it once nobody is speaking."""
+        tasks, self.news = self.news, []
+        ws = self.ws
+        for task in tasks:
+            task.reported = True
+            if task.state == "done":
+                text = AGENT_NEWS.format(task=one_line(task.label, 300), answer=one_line(task.answer, 1500)
+                                         or "агент закончил, ничего не сказав")
+            else:
+                text = AGENT_FAILED.format(task=one_line(task.label, 300), error=one_line(task.why, 300))
+            log(f"[LIVE] the agent's answer goes to xAI, {task.took():.0f} s after the task: "
+                f"{one_line(task.answer or task.why, 200)}")
+            if self.record:
+                self.record.agent(task.answer or task.why, task=task.label, status=task.state)
+            self.post(ws, {"type": "conversation.item.create", "item": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+        self.post(ws, {"type": "response.create"})
 
     def set_volume(self, arguments):
         """The knob service owns the volume (src/knob.py); this asks it over its socket."""
@@ -1029,8 +1109,8 @@ class Conversation:
             self.settle(self.duplex.queued())  # a hang-up in the middle of an answer
             self.record.end(self.why_code, self.why)
         self.duplex.close()
-        if self.camera:
-            self.camera.close()
+        if self.agent:  # in a thread of its own: Grok takes a second or two to save its session and leave
+            threading.Thread(target=self.agent.close, daemon=True).start()
         if self.args.dump and self.duplex.record:
             import wave
             path = pathlib.Path(self.args.dump)
@@ -1151,9 +1231,10 @@ def parser():
                         default=env("RASPIDR_LIVE_WEB_SEARCH", "on").strip().lower() not in ("0", "off", "no", "false"),
                         help="web search for the model (default: RASPIDR_LIVE_WEB_SEARCH, on)")
     parser.add_argument("--ring", choices=("knob", "off"), default="knob", help="show the state on the ring")
-    parser.add_argument("--camera", choices=("on", "off"), default="on", help="the `look` tool: the camera runs "
-                        "for the length of the conversation")
-    parser.add_argument("--keep-photo", help="write every frame `look` takes to this file")
+    parser.add_argument("--agent", choices=("on", "off"),
+                        default="off" if env("RASPIDR_AGENT", "on").strip().lower() in ("0", "off", "no", "false")
+                        else "on", help="the text agent (src/agent.py: Grok Build) works beside the voice model "
+                        "for the length of the conversation (default: RASPIDR_AGENT, on)")
     parser.add_argument("--sessions", choices=("on", "off"), default="on", help="the conversation is a call of a "
                         "session (src/sessions.py): it goes on with the earlier one within the timeout and is kept in "
                         "the archive; off — it starts from nothing and nothing is kept")

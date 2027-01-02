@@ -16,7 +16,9 @@ architecture, hardware quirks and wake word training are documented there.
   the volume and the Triki BLE token (`src/triki.py`, a wireless knob); the assistant talks to it over a unix socket. `src/wakeword.py` is also a standalone detector.
   With `RASPIDR_LIVE=on` the wake word opens a full duplex conversation with xAI's voice model instead of the
   STT → Hermes → TTS pipeline: `src/live.py` (audio loop, session, tools), `src/aec.py` (echo canceller),
-  `src/xai_auth.py` (sign-in to the xAI subscription), `src/camera.py` (the `look` tool), `src/sessions.py` (calls
+  `src/xai_auth.py` (sign-in to the xAI subscription), `src/agent.py` (the voice model's partner: Grok Build run
+  for the length of a call, its tools `call_agent`, `steer_agent`, `control_agent`), `src/camera.py` (frames of
+  the camera; nothing uses it at the moment), `src/sessions.py` (calls
   within half an hour go on with one conversation; the archive of conversations in `~/raspidr-data/sessions/`).
 - `crates/knob/` — `raspidr-knob`, the knob service in Rust (Cargo workspace in the repo root): the same encoder,
   ring, volume, battery and socket protocol as `src/knob.py`, without the Triki token, on kernel edge interrupts —

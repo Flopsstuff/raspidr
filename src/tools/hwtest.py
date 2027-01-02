@@ -136,6 +136,10 @@ def test_ups(ctx):
         except OSError as e:
             return FAIL, f"CW2015 doesn't answer ({e}) — reseat the UPS board"
 
+        # no pull: the UPS drives power-good only weakly, and the Pi's boot-time pull-up would keep it high on battery
+        pi.set_mode(POWER_GPIO, pigpio.INPUT)
+        pi.set_pull_up_down(POWER_GPIO, pigpio.PUD_OFF)
+        time.sleep(0.05)
         power = _power_good(pi)
         log(f"CW2015 version=0x{version:02x}  {volts:.2f} V  {soc:.1f}%  "
             f"power: {'charger' if power else 'battery'}")

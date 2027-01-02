@@ -2,6 +2,7 @@
 //!
 //!     assistant → knob:  mode <ring mode>
 //!                        volume <level> | +<steps> | -<steps>
+//!                        wake on | wake off               (the switch of the long press)
 //!     knob → assistant:  wake on | wake off, press, double, summon,
 //!                        battery <percent>|unknown charger|battery,
 //!                        volume <level> <levels>          (on connect and on every turn of the knob)

@@ -104,6 +104,14 @@ I2C buses: `/dev/i2c-1` (GPIO2/3, all devices are here), `/dev/i2c-2` (HDMI DDC,
 - At boot, the `wm8960-soundcard.service` service (`/usr/bin/wm8960-soundcard`) waits for `0x1a` on I2C1,
   applies the overlay, recreates the symlinks `/etc/asound.conf` → `/etc/wm8960-soundcard/asound.conf`
   and `/var/lib/alsa/asound.state`, then runs `alsactl restore`. Log: `/var/log/wm8960-soundcard.log`.
+  Two things follow from that last command, both seen on every boot:
+  - **it exits 99 and the unit shows as failed**, though our card is restored: `alsactl restore` covers all cards,
+    the HDMI one (`vc4hdmi`, from `vc4-kms-v3d`) has no section in the state file, gets ALSA's generic init, and
+    that ends with `EXIT="99"` (`/usr/share/alsa/init/00main`). Harmless — the RaspiDR units are only ordered
+    after it. `raspidr.sh install` adds a drop-in with `SuccessExitStatus=99`;
+  - **it puts the speaker back to its maximum**: the state file it links in holds `Speaker` = 127, and the file
+    `alsactl store` wrote at shutdown is removed first. Nothing restores the mixer after that, so the Rust knob
+    (ordered after this unit) applies the volume it remembers. Don't restart the unit on a running speaker.
 - ALSA: `pcm.!default` = asym, playback → `dmix` (`ipc_key 555555`) on `hw:wm8960soundcard`,
   capture → `dsnoop` 2ch (`ipc_key 666666`). Simultaneous playback and capture work.
 - Card 0 mixer (`amixer -c 0`): `Speaker` (127 = +6 dB, see below), `Headphone` (0%), `Playback`,

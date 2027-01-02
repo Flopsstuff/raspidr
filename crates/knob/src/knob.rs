@@ -13,22 +13,25 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::gauge::Gauge;
 use crate::gpio::{self, mono_ns, Input};
 use crate::inputs::{Button, Gesture};
 use crate::log;
+use crate::powerlog::PowerLog;
 use crate::ring::{Overlay, RingHandle};
 use crate::spi::SpiRing;
 use crate::server::{Event, Server};
 use crate::sound::Sounds;
-use crate::state;
+use crate::state::{self, State};
 use crate::volume::{self, Volume, LEVELS};
 
 const BATTERY_POLL: Duration = Duration::from_secs(60);
 /// Reads in a row under the shutdown voltage before the poweroff: a load dip mustn't power it off.
 const SHUTDOWN_READS: u32 = 3;
 const TICK_GAP: Duration = Duration::from_millis(150);
+/// The volume goes to the state file this long after the last step: one write per turn of the knob, not per detent.
+const SAVE_DELAY: Duration = Duration::from_secs(2);
 
 pub struct Options {
     /// Watch and talk to the assistant, but change nothing: no volume, no sounds, no ring, no state file, no poweroff.
@@ -48,6 +51,13 @@ struct Knob {
     server: Server,
     state: PathBuf,
     awake: bool,
+    /// When to write the state file because the volume changed.
+    save_at: Option<Instant>,
+    /// The level the state file holds (0-based): what the mixer has, unless the restore at start failed — then
+    /// still the level to restore, so that an unrelated save (the wake word switch) doesn't replace it with the
+    /// maximum the mixer was left at. A change of the volume that the mixer takes moves it.
+    remembered: usize,
+    power_log: Option<PowerLog>,
     soc: Option<f64>,
     volts: Option<f64>,
     low: bool,
@@ -125,10 +135,20 @@ impl Knob {
             "mode" => {
                 self.ring.set_mode(arg);
             }
+            // the voice model's `mute_microphone`: the same switch as the long press, with its sound and ring
+            "wake" if arg == "on" || arg == "off" => {
+                log!("[KNOB] the assistant asks for the microphone {arg}");
+                if (arg == "on") != self.awake {
+                    self.toggle();
+                }
+            }
             "volume" => {
                 // from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
                 let Some(wanted) = volume::wanted(arg, self.volume.level) else { return };
                 let moved = self.volume.set(wanted).await;
+                if moved {
+                    self.volume_changed();
+                }
                 self.show_volume(!moved);
                 let level = self.volume.level + 1;
                 log!("[KNOB] volume {level}/{LEVELS} (asked {arg}){}", if moved { "" } else { " — no change" });
@@ -154,14 +174,28 @@ impl Knob {
         }
     }
 
+    /// The mixer took a new level: that is the one to remember, written once the knob has come to rest.
+    fn volume_changed(&mut self) {
+        self.remembered = self.volume.level;
+        self.save_at = Some(Instant::now() + SAVE_DELAY);
+    }
+
+    /// The wake word switch and the volume, for the next start.
+    fn save_state(&mut self) {
+        self.save_at = None;
+        if self.dry {
+            return;
+        }
+        let state = State { awake: self.awake, volume: Some(self.remembered + 1) };
+        if let Err(e) = state::save(&self.state, &state) {
+            log!("[KNOB] can't save {}: {e}", self.state.display());
+        }
+    }
+
     /// Wake word and microphone off / on.
     fn toggle(&mut self) {
         self.awake = !self.awake;
-        if !self.dry {
-            if let Err(e) = state::save_awake(&self.state, self.awake) {
-                log!("[KNOB] can't save {}: {e}", self.state.display());
-            }
-        }
+        self.save_state();
         self.sounds.play(if self.awake { "wake_on" } else { "wake_off" });
         self.ring.overlay(if self.awake { Overlay::WakeOn } else { Overlay::WakeOff });
         self.ring.set_muted(!self.awake);
@@ -171,6 +205,9 @@ impl Knob {
 
     async fn turn(&mut self, delta: i32) {
         let moved = self.volume.step(delta).await;
+        if moved {
+            self.volume_changed();
+        }
         self.show_volume(!moved); // every step restarts the overlay: the bar holds while turning
         if !self.ring.quiet() {
             let tick_done = self.tick.as_mut().map_or(true, |tick| !matches!(tick.try_wait(), Ok(None)));
@@ -186,6 +223,9 @@ impl Knob {
     }
 
     async fn on_battery(&mut self, reading: Reading) {
+        if let Some(power_log) = self.power_log.as_mut() {
+            power_log.record(reading, self.charging);
+        }
         self.soc = reading.map(|(soc, _)| soc);
         self.volts = reading.map(|(_, volts)| volts);
         self.send_battery();
@@ -231,6 +271,7 @@ impl Knob {
         self.sounds.play_wait("battery_low").await;
         self.sounds.play_wait("power_off").await;
         sleep(Duration::from_millis(500)).await;
+        self.save_state();
         if self.dry {
             log!("[BAT] dry run — staying on");
             self.under = 0;
@@ -284,6 +325,15 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         }
     };
     let state = state::path();
+    let saved = state::load(&state);
+    // the sound card's boot script leaves the speaker at its maximum: put back what the user had
+    let mut volume = Volume::read(opts.dry).await;
+    let mixer = volume.level;
+    let wanted = saved.volume.filter(|level| (1..=LEVELS).contains(level)).map(|level| level - 1);
+    let restored = match wanted {
+        Some(level) if level != mixer && !opts.dry => volume.set(level as i64).await,
+        _ => false,
+    };
     let (server, mut events) = Server::listen(&opts.socket)?;
     let battery_now = Arc::new(Notify::new());
     let (readings_tx, mut readings) = unbounded_channel();
@@ -291,11 +341,14 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     let mut knob = Knob {
         dry: opts.dry,
         ring: RingHandle::start(ring_output),
-        volume: Volume::read(opts.dry).await,
+        volume,
         sounds: Sounds::new(&opts.root, opts.dry),
         server,
-        awake: state::load_awake(&state),
+        awake: saved.awake,
         state,
+        save_at: None,
+        remembered: wanted.unwrap_or(mixer),
+        power_log: if opts.dry { None } else { config::power_log(&opts.root).map(PowerLog::new) },
         soc: None,
         volts: None,
         low: false,
@@ -309,8 +362,13 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     };
     knob.ring.set_muted(!knob.awake);
     log!(
-        "[KNOB] volume {}/{LEVELS}, wake word {}, socket {}; power: {}; low battery under {}%, poweroff under {:.2} V{}",
+        "[KNOB] volume {}/{LEVELS}{}, wake word {}, socket {}; power: {}; low battery under {}%, poweroff under {:.2} V{}",
         knob.volume.level + 1,
+        match wanted {
+            _ if restored => format!(" (restored, the mixer was at {}/{LEVELS})", mixer + 1),
+            Some(level) if level != mixer && !opts.dry => format!(" (NOT restored to {}/{LEVELS}: the mixer refused)", level + 1),
+            _ => String::new(),
+        },
         if knob.awake { "on" } else { "OFF" },
         opts.socket.display(),
         if charging { "charger" } else { "battery" },
@@ -325,6 +383,7 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     loop {
         // the only timer of the knob itself: armed while the button is held and not yet a long press
         let long_press = button.deadline().map(|at| Instant::now() + Duration::from_nanos(at.saturating_sub(mono_ns())));
+        let save_at = knob.save_at;
         tokio::select! {
             // in this order: after a stall (amixer, a goodbye sound) a release that is already queued must be
             // seen before the long-press timer, or a short press would turn into a long one
@@ -346,9 +405,13 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
             }
             Some(event) = events.recv() => knob.on_event(event).await,
             Some(reading) = readings.recv() => knob.on_battery(reading).await,
+            _ = sleep_until(save_at.unwrap_or_else(Instant::now)), if save_at.is_some() => knob.save_state(),
             _ = term.recv() => break,
             _ = int.recv() => break,
         }
+    }
+    if knob.save_at.is_some() {
+        knob.save_state(); // a volume change still waiting for its write
     }
     knob.ring.close().await;
     Ok(())

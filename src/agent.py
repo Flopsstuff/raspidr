@@ -217,6 +217,7 @@ class Agent:
         self.on_done, self.on_step, self.log = on_done, on_step, log
         self.lock = threading.RLock()  # the tasks, the session and the answers awaited
         self.writing = threading.Lock()  # Grok's stdin
+        self.starting = threading.Lock()  # one start at a time; the tasks' lock is not held meanwhile
         self.proc = None
         self.session = None  # Grok's session id once it is open
         self.resumed = False
@@ -255,12 +256,17 @@ class Agent:
     # ------------------------------------------------------------ the process
 
     def start(self):
-        """Starts Grok (once). Raises AgentError when it cannot be started."""
-        with self.lock:
-            if self.proc is not None:
-                return
-            if self.closed:
-                raise AgentError("the agent is closed")
+        """Starts Grok (once). Raises AgentError when it cannot be started.
+
+        The tasks' lock is held only to look at the state and to take the process in: preparing the folder can
+        wait a minute for Grok to trust it, and busy(), ask() and status() are called from the loop that carries
+        the call's sound."""
+        with self.starting:
+            with self.lock:
+                if self.proc is not None:
+                    return
+                if self.closed:
+                    raise AgentError("the agent is closed")
             if not self.binary:
                 raise AgentError("Grok is not installed (https://x.ai/cli/install.sh)")
             cmd = giving_way() + confinement(self.sandbox, self.folder) + [self.binary, "agent"]
@@ -270,12 +276,20 @@ class Agent:
             cmd += ["--reasoning-effort", self.effort] if self.effort else []
             environ = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
             try:
-                self.proc = subprocess.Popen(cmd + ["stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                             stderr=subprocess.PIPE, cwd=str(self.folder), env=environ)
+                proc = subprocess.Popen(cmd + ["stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, cwd=str(self.folder), env=environ)
             except OSError as e:
                 raise AgentError(f"Grok did not start: {e}") from e
-            threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
-            threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
+            with self.lock:
+                closed = self.closed
+                if not closed:
+                    self.proc = proc
+            if closed:  # closed while it was starting: nobody is left to stop it later
+                proc.kill()
+                proc.wait()
+                raise AgentError("the agent is closed")
+            threading.Thread(target=self._read, args=(proc,), daemon=True).start()
+            threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
 
     def _prepare(self):
         """The agent's folder as Grok is to find it: with AGENTS.md, which says what the agent is, and trusted,

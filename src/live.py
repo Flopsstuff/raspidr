@@ -598,9 +598,11 @@ class Conversation:
                     + (f"; fell behind: {dropped * 20} ms of the microphone dropped" if dropped else ""))
             if self.end_after_answer and not playing and not self.user_talking:
                 if self.mute_after_answer:
-                    sent = bool(self.ring) and self.ring.set_awake(False)
-                    log("[LIVE] the knob is asked to switch the microphone off" if sent
-                        else "[LIVE] no knob to switch the microphone off")
+                    # the assistant stops listening at once; the knob is asked for the ring, the sound and the
+                    # state that survives a restart, and again when it reconnects if it is away right now
+                    confirmed = bool(self.ring) and await self.in_thread(self.ring.set_awake, False)
+                    log("[LIVE] the knob switched the microphone off" if confirmed
+                        else "[LIVE] the knob did not confirm the microphone switch: it is asked again when it is back")
                     return self.end("the model switched the microphone off (mute_microphone)")
                 return self.end("the model ended it (end_conversation)")
             if self.args.idle and now - self.active_at > self.args.idle:

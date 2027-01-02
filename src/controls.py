@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import threading
+import time
 
 BUTTON_GPIO = 23
 KNOB_SOCKET = os.environ.get("KNOB_SOCKET", "/tmp/raspidr-knob.sock")
@@ -24,6 +25,7 @@ class KnobLink:
         self.summon = threading.Event()  # Triki token button: interrupt when busy, greeting + listening when idle
         self.awake = threading.Event()  # wake word and microphone on (long press toggles)
         self.awake.set()
+        self.want_awake = None  # the state set_awake asked the knob for and the knob has not confirmed yet
         self.battery = None  # (percent or None — the gauge doesn't answer, charging) from the knob; None — no word yet
         self.volume = None  # (level 1.., levels) from the knob; None — no word yet
         self.volume_news = threading.Event()  # the knob has answered a `volume` request
@@ -52,14 +54,19 @@ class KnobLink:
             self._send(f"volume {arg}")
         return self.volume if self.volume_news.wait(timeout) else None
 
-    def set_awake(self, awake):
-        """Asks the knob to switch the wake word and the microphone on / off — what its long press does. The knob
-        then tells everyone `wake on` / `wake off`, which is what sets self.awake. False — no connection."""
+    def set_awake(self, awake, timeout=2.0):
+        """Switches the wake word and the microphone on / off — what the knob's long press does. self.awake changes
+        at once, so the assistant obeys even while the knob is away (restarting); the knob is asked too, and asked
+        again on every reconnect until it says the same: it owns the ring, the sound and the state that survives
+        a restart. True — the knob confirmed within `timeout` s."""
         with self.lock:
-            if not self.sock:
-                return False
+            self.want_awake = awake
+            (self.awake.set if awake else self.awake.clear)()
             self._send("wake " + ("on" if awake else "off"))
-        return True
+        deadline = time.monotonic() + timeout
+        while self.want_awake is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return self.want_awake is None
 
     # ------------------------------------------------------------ connection
 
@@ -88,6 +95,8 @@ class KnobLink:
             with self.lock:
                 self.sock = s
                 self._send(f"mode {self.mode}")  # the knob may have restarted: bring the ring back
+                if self.want_awake is not None:  # …and a microphone switch it never heard of
+                    self._send("wake " + ("on" if self.want_awake else "off"))
             self.log("[KNOB] connected")
             try:
                 for line in s.makefile(encoding="utf-8"):
@@ -108,10 +117,14 @@ class KnobLink:
             self.double.set()
         elif line == "summon":
             self.summon.set()
-        elif line == "wake on":
-            self.awake.set()
-        elif line == "wake off":
-            self.awake.clear()
+        elif line in ("wake on", "wake off"):
+            on = line == "wake on"
+            with self.lock:
+                # while a switch we asked for is unconfirmed, the knob's other state is old news (what it sends
+                # on connect), not a long press: it must not switch the microphone back
+                if self.want_awake is None or self.want_awake == on:
+                    self.want_awake = None
+                    (self.awake.set if on else self.awake.clear)()
         elif line.startswith("volume "):
             parts = line.split()[1:]
             if len(parts) >= 2 and all(part.isdigit() for part in parts[:2]):

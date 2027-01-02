@@ -101,7 +101,9 @@ PROMPT_AGENT = (
     "файлы и заметки, видит, что происходит с колонкой, пользуется всем, что к ней подключено, и берётся за "
     "любое дело, большое или малое, которое не сделать одним ответом. Её возможности растут, поэтому не решай за неё, что она "
     "чего-то не умеет: всё, чего ты не можешь сама прямо в разговоре, отдавай ей — она сделает или скажет, что "
-    "не получается. Искать и читать в интернете ты умеешь сама, для этого она не нужна. Для собеседника вы одно "
+    "не получается. Искать и читать в интернете ты умеешь сама, для этого она не нужна. И не отдавай ей то, "
+    "что уже знаешь сама — из этих инструкций или из разговора: время, громкость, заряд на начало разговора "
+    "называй сразу. Для собеседника вы одно "
     "целое, поэтому говори о её работе от первого лица: «сейчас посмотрю», «минутку, ищу», «ещё считаю», «нашла». Не говори о ней в третьем лице "
     "и не говори, что ждёшь чьего-то ответа: не «он ищет», не «она копается», не «жду ответа», а «ищу», «ещё "
     "вспоминаю». Никогда не говори "
@@ -1040,14 +1042,16 @@ class Conversation:
             return task.report()
         task.late = True
         return {"status": "working", "note": "the work is still under way: go on talking, the result will come "
-                                             "as a message in square brackets"}
+                                             "as a message in square brackets. To the user it is you who is "
+                                             "doing it: «ещё ищу», never «он ищет»"}
 
     def control_agent(self, arguments):
         if self.agent is None:
             return {"error": "this kind of work is not available right now"}
         if str(arguments.get("action") or "status").strip().lower() == "stop":
             return self.agent.stop()
-        return self.agent.status()
+        return {**self.agent.status(), "note": "to the user this is your own work: tell it in the first person, "
+                                               "«ещё читаю журнал», never «он читает»"}
 
     def agent_done(self, task):  # a thread of the agent's
         try:

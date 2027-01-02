@@ -2,7 +2,7 @@
 //! (template: .env.example); a variable of the same name in the environment wins. A missing or unusable value
 //! falls back to the default, with a line in the log.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::log;
 
@@ -13,6 +13,8 @@ const SHUTDOWN_VOLTS: (&str, f64) = ("RASPIDR_SHUTDOWN_VOLTS", 3.6);
 const LOW_BATTERY: (&str, f64) = ("RASPIDR_LOW_BATTERY", 15.0);
 /// The indicator goes off again this many percent higher, so it doesn't flicker at the threshold.
 const LOW_BATTERY_HYSTERESIS: f64 = 3.0;
+/// Where every battery reading is appended (see powerlog.rs); `off` — nowhere.
+const POWER_LOG: (&str, &str) = ("RASPIDR_POWER_LOG", "~/.local/state/raspidr/power.csv");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Config {
@@ -27,8 +29,7 @@ impl Config {
 
     /// From the environment and `<root>/.env`.
     pub fn load(root: &Path) -> Self {
-        let file = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
-        Self::from(|name| std::env::var(name).ok().or_else(|| lookup(&file, name)))
+        Self::from(settings(root))
     }
 
     fn from(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -48,6 +49,28 @@ impl Config {
             low_battery: number(LOW_BATTERY, 0.0..=100.0),
         }
     }
+}
+
+/// A setting by name: the environment first, then `<root>/.env`.
+fn settings(root: &Path) -> impl Fn(&str) -> Option<String> {
+    let file = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+    move |name| std::env::var(name).ok().or_else(|| lookup(&file, name))
+}
+
+/// The file of the power log, None when it is switched off.
+pub fn power_log(root: &Path) -> Option<PathBuf> {
+    power_log_from(settings(root)(POWER_LOG.0), std::env::var_os("HOME").map(PathBuf::from))
+}
+
+fn power_log_from(setting: Option<String>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let value = setting.filter(|v| !v.is_empty()).unwrap_or_else(|| POWER_LOG.1.to_string());
+    if ["off", "0", "no", "false"].contains(&value.to_lowercase().as_str()) {
+        return None;
+    }
+    Some(match (value.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(value),
+    })
 }
 
 /// The value of `name` in the text of a `.env` file: `NAME=value`, optional quotes, `#` lines are comments.
@@ -83,6 +106,18 @@ mod tests {
         assert_eq!(defaults.low_battery_off(), 18.0);
         let file = Config::from(|name| lookup(ENV, name));
         assert_eq!(file, Config { shutdown_volts: 3.5, low_battery: 20.0 });
+    }
+
+    #[test]
+    fn power_log_path() {
+        let home = || Some(PathBuf::from("/home/pi"));
+        assert_eq!(power_log_from(None, home()), Some(PathBuf::from("/home/pi/.local/state/raspidr/power.csv")));
+        assert_eq!(power_log_from(Some(String::new()), home()), Some(PathBuf::from("/home/pi/.local/state/raspidr/power.csv")));
+        assert_eq!(power_log_from(Some("~/power.csv".into()), home()), Some(PathBuf::from("/home/pi/power.csv")));
+        assert_eq!(power_log_from(Some("/var/tmp/p.csv".into()), home()), Some(PathBuf::from("/var/tmp/p.csv")));
+        for off in ["off", "OFF", "0", "no", "false"] {
+            assert_eq!(power_log_from(Some(off.into()), home()), None, "{off}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod frames;
 mod ws2812;
 mod inputs;
 mod log;
+mod powerlog;
 mod ring;
 mod server;
 mod sound;

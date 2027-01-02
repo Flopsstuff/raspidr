@@ -6,6 +6,8 @@ Power draw of the speaker, estimated from how fast the UPS-Lite battery drains (
     .venv/bin/python src/tools/powerlog.py report [-o ~/power.csv] [--window 10]
 
 log:    every --every s appends time, charge %, cell volts, charger on/off and CPU busy % (of all 4 cores) to a CSV.
+        Not needed with the Rust knob (RASPIDR_KNOB=rust): it appends every battery reading, one a minute, to
+        ~/.local/state/raspidr/power.csv in this same format — `report -o` that file.
 report: for every stretch on battery (charger off) — a linear fit of the charge over time → average watts,
         W ≈ %/h / 100 × 3.7 Wh (1000 mAh × 3.7 V nominal), and the same per --window minutes next to the CPU load,
         so quiet and busy stretches can be told apart. The gauge's charge is a model estimate: expect ±10–15%.

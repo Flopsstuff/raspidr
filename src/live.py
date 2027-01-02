@@ -121,6 +121,8 @@ PROMPT_AGENT = (
 )
 OVER = object()  # what unless_over() gives when the conversation ended first
 AGENT_WAIT = 8.0  # s a tool call waits for the agent's answer before it says "working" and the answer comes later
+ANSWER_WAIT = 5.0  # s xAI has to begin an answer it was asked for: it drops a request without a word when another
+# answer is being made, so a request stands for this long at most
 AGENT_QUIET = 0.7  # s nobody has spoken for before a late answer of the agent's is told to the voice model
 AGENT_NEWS = ("[Это не слова собеседника, а результат твоей собственной работы. Ты занималась задачей: «{task}». "
               "Вот что получилось: «{answer}».{cut} Расскажи это собеседнику коротко, своими словами и от первого "
@@ -504,6 +506,7 @@ class Conversation:
         self.calls = {}  # call id → the function call of the response under way
         self.tasks = set()  # tool calls being carried out
         self.responding = False  # xAI is making an answer: another cannot be asked for meanwhile
+        self.asked_at = None  # when an answer was asked of xAI that it has not begun yet
         self.agent = None  # the text agent (src/agent.py), for this call
         self.news = []  # the agent's tasks that ended after their tool call had answered "working": to be told
         self.telling = False  # tell_news() is at it
@@ -634,7 +637,7 @@ class Conversation:
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
         self.ws = ws
-        self.responding = False
+        self.responding, self.asked_at = False, None
         self.linked_at = time.monotonic()
         self.linked.set()
         log(f"[LIVE] xAI session ready in {(time.monotonic() - t0) * 1000:.0f} ms: voice {args.voice}, "
@@ -796,7 +799,8 @@ class Conversation:
                     return self.end("the model switched the microphone off (mute_microphone)", "muted")
                 return self.end("the model ended it (end_conversation)", "goodbye")
             if ((self.news or self.unsaid) and not self.telling and not playing and not self.user_talking
-                    and not self.responding and not self.end_after_answer and self.linked.is_set()
+                    and not self.responding and not self.answer_pending() and not self.end_after_answer
+                    and self.linked.is_set()
                     and now - self.active_at >= AGENT_QUIET):
                 self.telling = True
                 self.active_at = now
@@ -902,7 +906,7 @@ class Conversation:
                 self.record.user(text)
 
     def on_response_created(self, event, ws):
-        self.responding = True
+        self.responding, self.asked_at = True, None
         self.items.clear()
         self.calls = {}
         self.cut.clear()
@@ -939,7 +943,7 @@ class Conversation:
                 self.final[item] = text  # on record when it has been played: said()
 
     def on_response_done(self, event, ws):
-        self.responding = False
+        self.responding, self.asked_at = False, None
         response = event.get("response") or {}
         usage = event.get("usage") or response.get("usage") or {}
         status = response.get("status")
@@ -1008,12 +1012,25 @@ class Conversation:
                                           "item": {"type": "function_call_output", "call_id": call["call_id"],
                                                    "output": json.dumps(output, ensure_ascii=False)}}))
                 if not self.end_after_answer and not stale:  # after a goodbye nothing more is said
-                    await ws.send(json.dumps({"type": "response.create"}))  # xAI answers new speech itself
+                    await self.ask_answer(ws)  # xAI answers new speech itself
                 return
             except Exception as e:  # noqa: BLE001 - websockets' closing errors
                 log(f"[LIVE] the answer of {name} did not reach xAI: {e!r}")
                 if ws is self.ws:
                     self.drop(f"the socket ended: {e!r}")  # listen() may not have seen it yet
+
+    def answer_pending(self):
+        """An answer has been asked of xAI and it has not begun it yet."""
+        return self.asked_at is not None and time.monotonic() - self.asked_at < ANSWER_WAIT
+
+    async def ask_answer(self, ws):
+        """Asks xAI to answer (response.create), once no other answer is being made or awaited: xAI drops a
+        request that comes meanwhile, and says nothing about it — what it was to say would never be said."""
+        deadline = time.monotonic() + ANSWER_WAIT
+        while (self.responding or self.answer_pending()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        self.asked_at = time.monotonic()
+        await ws.send(json.dumps({"type": "response.create"}))
 
     # ------------------------------------------------------------ the text agent
 
@@ -1097,7 +1114,7 @@ class Conversation:
                 if self.record:
                     self.record.agent(task.answer or task.why, task=task.label, status=task.state)
             if self.unsaid:
-                await ws.send(json.dumps({"type": "response.create"}))
+                await self.ask_answer(ws)
                 self.unsaid = False
         except Exception as e:  # noqa: BLE001 - websockets' closing errors
             log(f"[LIVE] the agent's answer did not reach xAI: {e!r}; it is told when the session is open again")

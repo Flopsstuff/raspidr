@@ -225,7 +225,21 @@ class Sessions:
             self.private = True
         inside = len(path.relative_to(self.folder).parts)
         for part in reversed([path, *path.parents][:inside]):
-            part.mkdir(mode=0o700, exist_ok=True)
+            try:
+                part.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            self._sync_dir(part.parent)
+
+    @staticmethod
+    def _sync_dir(path):
+        """Forces the folder itself to the card: a new or a replaced file is in it only then. Without it a power
+        cut right after a write could bring back the current.json of before."""
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _private(path, flags):
@@ -234,10 +248,13 @@ class Sessions:
     def _append(self, folder, name, text):
         path = self.folder / folder
         self._mkdir(path)
+        new = not (path / name).exists()
         with open(path / name, "a", encoding="utf-8", opener=self._private) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        if new:
+            self._sync_dir(path)
 
     def _replace(self, path, data):
         self._mkdir(path.parent)
@@ -247,6 +264,7 @@ class Sessions:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        self._sync_dir(path.parent)
 
     def _write_json(self, path, value):
         self._replace(path, (json.dumps(value, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
@@ -260,6 +278,7 @@ class Sessions:
         try:
             if json.loads(path.read_text(encoding="utf-8")).get("folder") == folder:
                 path.unlink()
+                self._sync_dir(self.folder)
         except (OSError, ValueError, AttributeError):
             pass
 

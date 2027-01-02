@@ -28,6 +28,7 @@ name prefix to catch (default "Triki"; empty — off).
 Unix socket (controls.KNOB_SOCKET), newline-separated text:
     assistant → knob:  mode <leds mode>
                        volume <level> | +<steps> | -<steps>  (level 1..24; the ring shows the bar, no tick)
+                       wake on | wake off  (the same switch as the long press, with its sound and ring)
     knob → assistant:  wake on | wake off  (on connect and on every toggle), press, double, summon,
                        battery <percent>|unknown charger|battery  (on connect and whenever it changes),
                        volume <level> <levels>  (on connect and on every turn)
@@ -338,6 +339,9 @@ class Knob:
         cmd, _, arg = line.partition(" ")
         if cmd == "mode" and arg in MODES:
             self.ring.set_mode(arg)
+        elif cmd == "wake" and arg in ("on", "off"):
+            log(f"[KNOB] the assistant asks for the microphone {arg}")
+            self.set_awake(arg == "on")
         elif cmd == "volume" and re.fullmatch(r"[+-]?\d+", arg):
             # from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
             moved = self.volume.move(int(arg)) if arg[0] in "+-" else self.volume.set(int(arg) - 1)

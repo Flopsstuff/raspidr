@@ -52,6 +52,15 @@ class KnobLink:
             self._send(f"volume {arg}")
         return self.volume if self.volume_news.wait(timeout) else None
 
+    def set_awake(self, awake):
+        """Asks the knob to switch the wake word and the microphone on / off — what its long press does. The knob
+        then tells everyone `wake on` / `wake off`, which is what sets self.awake. False — no connection."""
+        with self.lock:
+            if not self.sock:
+                return False
+            self._send("wake " + ("on" if awake else "off"))
+        return True
+
     # ------------------------------------------------------------ connection
 
     def _send(self, line):

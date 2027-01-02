@@ -125,6 +125,13 @@ impl Knob {
             "mode" => {
                 self.ring.set_mode(arg);
             }
+            // the voice model's `mute_microphone`: the same switch as the long press, with its sound and ring
+            "wake" if arg == "on" || arg == "off" => {
+                log!("[KNOB] the assistant asks for the microphone {arg}");
+                if (arg == "on") != self.awake {
+                    self.toggle();
+                }
+            }
             "volume" => {
                 // from the assistant (the voice model's tool): the bar on the ring, no tick — it says so itself
                 let Some(wanted) = volume::wanted(arg, self.volume.level) else { return };

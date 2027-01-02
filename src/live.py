@@ -24,7 +24,8 @@ is told how much of its answer was heard (conversation.item.truncate).
     python src/live.py --calibrate     measure the loudspeaker → microphone delay (plays 3 s of noise)
     python src/live.py --aec off       no echo cancellation (headphones, or to hear what it does)
 
-The model's tools: `end_conversation`, `set_volume` (the knob service owns the volume) and `look`. The voice model
+The model's tools: `end_conversation`, `set_volume` and `mute_microphone` (the knob service owns the volume and
+the wake word switch) and `look`. The voice model
 does not see images (xAI drops an image item), so `look` takes a frame from the camera (src/camera.py) and asks a
 Grok model that does, over the API key (XAI_API_KEY; RASPIDR_VISION_MODEL), what the voice model wants to know; the
 answer comes back to it as text.
@@ -77,7 +78,10 @@ PROMPT = (
     "по-разговорному: одна-три фразы, без списков и без зачитывания ссылок. Если тебя перебили — замолчи и слушай. Если не расслышала — переспроси. "
     "Когда собеседник прощается или просит закончить разговор, скажи одну короткую прощальную фразу и в том же "
     "ответе вызови end_conversation: после неё микрофон выключится. Громкость колонки ты меняешь сама через "
-    "set_volume, когда просят громче, тише или называют уровень; после этого подтверди парой слов."
+    "set_volume, когда просят громче, тише или называют уровень; после этого подтверди парой слов. "
+    "Если просят совсем замолчать, выключить микрофон или больше не слушать — скажи одну короткую фразу о том, что "
+    "включить тебя обратно можно долгим нажатием на ручку колонки, и в том же ответе вызови mute_microphone: после "
+    "этого ты не услышишь даже своего имени."
 )
 PROMPT_CAMERA = (
     " У тебя есть камера, она смотрит на то, что перед колонкой. Когда просят посмотреть, что-то показывают, "
@@ -110,6 +114,15 @@ VOLUME_TOOL = {
         "change": {"type": "integer", "minimum": -100, "maximum": 100,
                    "description": "percent points to add to the current volume; negative to lower it"}},
         "required": []},
+}
+MUTE_TOOL = {
+    "type": "function", "name": "mute_microphone",
+    "description": "Switches the speaker's microphone and wake word off — what a long press of its knob does. The "
+                   "speaker then hears nothing at all, not even its name, until someone holds the knob for a "
+                   "second; you cannot undo it yourself. Call it when the user asks you to stop listening, to "
+                   "switch the microphone off or to be quiet for good — not for an ordinary goodbye — in the same "
+                   "turn as one short phrase that says how to switch it back on. It also ends the conversation.",
+    "parameters": {"type": "object", "properties": {}, "required": []},
 }
 LOOK_TOOL = {
     "type": "function", "name": "look",
@@ -389,7 +402,7 @@ def session_update(args, ring=None, camera=False):
         "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE},
                             "transcription": {"model": "grok-transcribe"}},
                   "output": {"format": {"type": "audio/pcm", "rate": args.out_rate}}},
-        "tools": [END_TOOL] + ([VOLUME_TOOL] if ring else []) + ([LOOK_TOOL] if camera else [])
+        "tools": [END_TOOL] + ([VOLUME_TOOL, MUTE_TOOL] if ring else []) + ([LOOK_TOOL] if camera else [])
         + ([{"type": "web_search"}] if args.web_search else []),
     }}
 
@@ -421,6 +434,7 @@ class Conversation:
             else:
                 log("[LIVE] no camera for this conversation: rpicam-vid or XAI_API_KEY is missing")
         self.end_after_answer = False  # the model said goodbye: the conversation ends when that has been played
+        self.mute_after_answer = False  # …and then the knob switches the microphone and the wake word off
         delay = args.aec_delay if args.aec_delay is not None else max(0, load_state().get("delay_ms", 0) - 20)
         self.duplex = Duplex(self.on_frame, device=args.device, aec=args.aec == "on", delay_ms=delay,
                              tail_ms=args.aec_tail, mic_gain_db=args.mic_gain, duck_db=args.duck,
@@ -583,6 +597,11 @@ class Conversation:
                     f"mic {fmt(lv['mic_play'])} → {fmt(lv['out_play'])}"
                     + (f"; fell behind: {dropped * 20} ms of the microphone dropped" if dropped else ""))
             if self.end_after_answer and not playing and not self.user_talking:
+                if self.mute_after_answer:
+                    sent = bool(self.ring) and self.ring.set_awake(False)
+                    log("[LIVE] the knob is asked to switch the microphone off" if sent
+                        else "[LIVE] no knob to switch the microphone off")
+                    return self.end("the model switched the microphone off (mute_microphone)")
                 return self.end("the model ended it (end_conversation)")
             if self.args.idle and now - self.active_at > self.args.idle:
                 return self.end(f"{self.args.idle:g} s of silence")
@@ -611,7 +630,7 @@ class Conversation:
         over = self.duplex.playing()
         log(f"[LIVE] xAI → speech started{' over the answer' if over else ''}")
         if self.end_after_answer:
-            self.end_after_answer = False
+            self.end_after_answer = self.mute_after_answer = False
             log("[LIVE] the user goes on: the conversation does not end")
         if over and not self.args.no_barge_in:
             dropped = self.duplex.clear()
@@ -692,13 +711,16 @@ class Conversation:
             arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
-        if name == "end_conversation":
+        if name in ("end_conversation", "mute_microphone"):
             stale = self.speech_count != speech_count  # the user went on before this task got its turn
             output = {"ok": not stale, **({"note": "the user went on speaking"} if stale else {})}
             if stale:
                 log("[LIVE] the user goes on: the conversation does not end")
+            elif name == "mute_microphone" and self.ring is None:
+                output = {"error": "the microphone switch is not available right now"}
             else:
                 self.end_after_answer = True  # watch() ends it when the goodbye has been played
+                self.mute_after_answer = name == "mute_microphone"
         elif name == "set_volume":
             output = await self.in_thread(self.set_volume, arguments)
             log(f"[LIVE] set_volume → {json.dumps(output)}")

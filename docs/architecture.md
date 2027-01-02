@@ -95,7 +95,8 @@ runs on its own, without the assistant: `.venv/bin/python src/live.py`.
   `~/.local/state/raspidr/live.json`). Measured: the speaker's own voice drops by 18–40 dB in the microphone, the
   model doesn't hear itself and a person can talk over it.
 - **Tools** of the model: `end_conversation` (it hangs up after saying goodbye), `set_volume` (through the knob
-  service, in percent or a step up/down), `look` (a camera frame described by a second, vision model —
+  service, in percent or a step up/down), `mute_microphone` (asked to stop listening for good: after its goodbye the
+  knob switches the wake word and the microphone off, as the long press does — only the long press brings them back), `look` (a camera frame described by a second, vision model —
   `RASPIDR_VISION_MODEL`, always paid through `XAI_API_KEY`: the voice model drops images), and xAI's own web search
   (on unless `.env` says `RASPIDR_LIVE_WEB_SEARCH=off`).
   Its instructions also carry the date and time, the battery charge and the volume.
@@ -145,6 +146,7 @@ Protocol — unix socket `KNOB_SOCKET` (default `/tmp/raspidr-knob.sock`), one t
 ```
 assistant → knob:  mode off|greet|listen|think|think_long|speak|error
                    volume 12 | +2 | -3  (a level 1..24 or steps; the ring shows the bar, no tick)
+                   wake on | wake off   (the switch of the long press, with its sound and ring)
 knob → assistant:  wake on | wake off   (right after connecting and on every toggle)
                    press                (short press)
                    double               (second click of a double click)

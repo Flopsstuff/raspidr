@@ -53,6 +53,10 @@ struct Knob {
     awake: bool,
     /// When to write the state file because the volume changed.
     save_at: Option<Instant>,
+    /// The level the state file holds (0-based): what the mixer has, unless the restore at start failed — then
+    /// still the level to restore, so that an unrelated save (the wake word switch) doesn't replace it with the
+    /// maximum the mixer was left at. A change of the volume that the mixer takes moves it.
+    remembered: usize,
     power_log: Option<PowerLog>,
     soc: Option<f64>,
     volts: Option<f64>,
@@ -143,7 +147,7 @@ impl Knob {
                 let Some(wanted) = volume::wanted(arg, self.volume.level) else { return };
                 let moved = self.volume.set(wanted).await;
                 if moved {
-                    self.save_at = Some(Instant::now() + SAVE_DELAY);
+                    self.volume_changed();
                 }
                 self.show_volume(!moved);
                 let level = self.volume.level + 1;
@@ -170,13 +174,19 @@ impl Knob {
         }
     }
 
+    /// The mixer took a new level: that is the one to remember, written once the knob has come to rest.
+    fn volume_changed(&mut self) {
+        self.remembered = self.volume.level;
+        self.save_at = Some(Instant::now() + SAVE_DELAY);
+    }
+
     /// The wake word switch and the volume, for the next start.
     fn save_state(&mut self) {
         self.save_at = None;
         if self.dry {
             return;
         }
-        let state = State { awake: self.awake, volume: Some(self.volume.level + 1) };
+        let state = State { awake: self.awake, volume: Some(self.remembered + 1) };
         if let Err(e) = state::save(&self.state, &state) {
             log!("[KNOB] can't save {}: {e}", self.state.display());
         }
@@ -196,7 +206,7 @@ impl Knob {
     async fn turn(&mut self, delta: i32) {
         let moved = self.volume.step(delta).await;
         if moved {
-            self.save_at = Some(Instant::now() + SAVE_DELAY);
+            self.volume_changed();
         }
         self.show_volume(!moved); // every step restarts the overlay: the bar holds while turning
         if !self.ring.quiet() {
@@ -337,6 +347,7 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
         awake: saved.awake,
         state,
         save_at: None,
+        remembered: wanted.unwrap_or(mixer),
         power_log: if opts.dry { None } else { config::power_log(&opts.root).map(PowerLog::new) },
         soc: None,
         volts: None,
@@ -353,7 +364,11 @@ pub async fn run(opts: Options) -> Result<(), Box<dyn Error>> {
     log!(
         "[KNOB] volume {}/{LEVELS}{}, wake word {}, socket {}; power: {}; low battery under {}%, poweroff under {:.2} V{}",
         knob.volume.level + 1,
-        if restored { format!(" (restored, the mixer was at {}/{LEVELS})", mixer + 1) } else { String::new() },
+        match wanted {
+            _ if restored => format!(" (restored, the mixer was at {}/{LEVELS})", mixer + 1),
+            Some(level) if level != mixer && !opts.dry => format!(" (NOT restored to {}/{LEVELS}: the mixer refused)", level + 1),
+            _ => String::new(),
+        },
         if knob.awake { "on" } else { "OFF" },
         opts.socket.display(),
         if charging { "charger" } else { "battery" },

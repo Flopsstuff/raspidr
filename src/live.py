@@ -123,8 +123,9 @@ OVER = object()  # what unless_over() gives when the conversation ended first
 AGENT_WAIT = 8.0  # s a tool call waits for the agent's answer before it says "working" and the answer comes later
 AGENT_QUIET = 0.7  # s nobody has spoken for before a late answer of the agent's is told to the voice model
 AGENT_NEWS = ("[Это не слова собеседника, а результат твоей собственной работы. Ты занималась задачей: «{task}». "
-              "Вот что получилось: «{answer}». Расскажи это собеседнику коротко, своими словами и от первого "
+              "Вот что получилось: «{answer}».{cut} Расскажи это собеседнику коротко, своими словами и от первого "
               "лица — как то, что выяснила сама.]")
+AGENT_CUT = " Работа не доведена до конца ({why}): скажи, что это только то, что успела."
 AGENT_FAILED = ("[Это не слова собеседника, а итог твоей собственной работы. Ты занималась задачей: «{task}». "
                 "Сделать её не получилось: {error}. Скажи об этом собеседнику коротко и от первого лица.]")
 
@@ -1083,7 +1084,8 @@ class Conversation:
                 task = self.news[0]
                 if task.state == "done":
                     text = AGENT_NEWS.format(task=one_line(task.label, 300), answer=one_line(task.answer, 1500)
-                                             or "работа сделана, сказать о ней нечего")
+                                             or "работа сделана, сказать о ней нечего",
+                                             cut=AGENT_CUT.format(why=one_line(task.why, 200)) if task.why else "")
                 else:
                     text = AGENT_FAILED.format(task=one_line(task.label, 300), error=one_line(task.why, 300))
                 await ws.send(json.dumps({"type": "conversation.item.create", "item": {

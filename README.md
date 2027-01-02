@@ -24,6 +24,7 @@ greeting → utterance recording → Groq STT → Hermes LLM agent → Groq TTS,
 ```
 src/            speaker code (deployed to the Pi): assistant.py is the entry point
 src/tools/      hardware checks and utilities (hwtest, micmeter, micprobe, record_samples, make_sounds)
+crates/         the Rust services for the Pi: knob (encoder, ring, volume, battery) and wake (the wake word)
 training/       wake word training scripts (datasets in training/data are downloaded/generated, not in git)
 models/         hey_peedor.npz — wake word model (Git LFS)
 sounds/         greetings, «секунду…» ("one sec…"), waiting sound (Git LFS)
